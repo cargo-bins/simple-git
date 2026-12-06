@@ -13,6 +13,7 @@ use gix::{
     clone, create,
     open::{self, Permissions},
     remote,
+    sec::identity::Credentials,
     url::Scheme,
     Url,
 };
@@ -233,6 +234,28 @@ fn userinfo_range(url: &str) -> Option<Range<usize>> {
     Some(start..at)
 }
 
+/// `url` without the user name and password of an http(s) URL, and them as
+/// the credentials for the transport to send, as it would from the URL.
+///
+/// gix puts the URL it is given in some of its errors, e.g. when the git
+/// config has an invalid `http.*` value, password included.
+fn take_credentials(mut url: Url) -> (Url, Option<Credentials>) {
+    if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
+        return (url, None);
+    }
+    let password = url.set_password(None);
+    let credentials = url
+        .set_user(None)
+        .map(|username| Credentials::UsernamePassword {
+            username,
+            // A token is often the user name alone, sent with an empty
+            // password, as `https://<token>@github.com/owner/repo`.
+            password: password.unwrap_or_default(),
+            oauth_refresh_token: None,
+        });
+    (url, credentials)
+}
+
 /// Which commit of a remote repository to check out, like the
 /// `--branch`, `--tag` and `--rev` options of `cargo install --git`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -337,8 +360,9 @@ impl Repository {
         path: &Path,
         kind: create::Kind,
     ) -> Result<clone::PrepareFetch, gix::Error> {
-        Ok(clone::PrepareFetch::new(
-            url.0,
+        let (url, credentials) = take_credentials(url.0);
+        let prepare = clone::PrepareFetch::new(
+            url,
             path,
             kind,
             create::Options {
@@ -349,7 +373,15 @@ impl Repository {
         )?
         .with_shallow(remote::fetch::Shallow::DepthAtRemote(
             NonZeroU32::new(1).unwrap(),
-        )))
+        ));
+        Ok(match credentials {
+            Some(credentials) => prepare.configure_connection(move |connection| {
+                Ok(connection
+                    .transport_mut()
+                    .set_credentials(credentials.clone())?)
+            }),
+            None => prepare,
+        })
     }
 
     /// WARNING: This is a blocking operation, if you want to use it in
@@ -550,12 +582,16 @@ impl Repository {
 
             // An anonymous remote, as cargo's index clones have no `origin`
             // configured, and cargo fetches from the URL the same way.
-            let prepare = repo
+            let (url, credentials) = take_credentials(url);
+            let remote = repo
                 .remote_at(url)?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
-                .with_fetch_tags(remote::fetch::Tags::None)
-                .connect(remote::Direction::Fetch)?
-                .prepare_fetch(&mut progress, Default::default())?;
+                .with_fetch_tags(remote::fetch::Tags::None);
+            let mut connection = remote.connect(remote::Direction::Fetch)?;
+            if let Some(credentials) = credentials {
+                connection.transport_mut().set_credentials(credentials)?;
+            }
+            let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
             // A shallow fetch always negotiates and receives a pack, even
             // if the remote `HEAD` has not moved, so check that first.
