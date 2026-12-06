@@ -172,29 +172,33 @@ impl FromStr for GitUrl {
         let url = Url::try_from(s).map_err(|err| GitError::new(redact_parse_error(s, err)))?;
         // gix rejects these when connecting, but with the whole URL, password
         // included, in its error. gix parses the userinfo of a file URL as
-        // part of its host.
-        let has_userinfo = url.user().is_some()
-            || url.password().is_some()
-            || url.host().is_some_and(|host| host.contains('@'));
-        if matches!(url.scheme, Scheme::Git | Scheme::File) && has_userinfo {
-            return Err(GitError::new(unused_userinfo_error(s, &url.scheme)));
+        // (part of) its host, which it rejects too.
+        let unused = match url.scheme {
+            Scheme::Git => url.user().is_some() || url.password().is_some(),
+            Scheme::File => {
+                url.host().is_some() || url.user().is_some() || url.password().is_some()
+            }
+            _ => false,
+        };
+        if unused {
+            return Err(GitError::new(unused_parts_error(s, &url.scheme)));
         }
         Ok(Self(url))
     }
 }
 
-/// The error for a user name or password in a URL whose `scheme` never uses
-/// them, with the input's userinfo replaced.
+/// The error for a URL with parts its `scheme` never uses, e.g. a user name
+/// or password, with the input's userinfo replaced.
 #[cold]
-fn unused_userinfo_error(s: &str, scheme: &Scheme) -> gix::Error {
-    let redacted = match userinfo_range(s) {
+fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
+    let input = match userinfo_range(s) {
         Some(userinfo) => format!("{}redacted{}", &s[..userinfo.start], &s[userinfo.end..]),
-        None => "redacted".to_owned(),
+        None => s.to_owned(),
     };
     gix::error::Message::new(format!(
-        "The {scheme} protocol does not use a user name or password"
+        "The URL has parts the {scheme} protocol does not use"
     ))
-    .with_input(redacted)
+    .with_input(input)
     .validation_error()
 }
 
@@ -774,10 +778,16 @@ mod tests {
                 "file://user:secret@localhost/repo.git",
                 "file://redacted@localhost/repo.git",
             ),
+            // gix parses `user:sec` as the host.
+            (
+                "file://user:sec/ret@localhost/repo.git",
+                "file://redacted@localhost/repo.git",
+            ),
+            ("file://localhost/repo.git", "file://localhost/repo.git"),
         ] {
             let err = url.parse::<GitUrl>().err().unwrap();
             for msg in [err.to_string(), format!("{err:?}"), format!("{err:#}")] {
-                assert!(!msg.contains("secret"), "{msg}");
+                assert!(!msg.contains("secret") && !msg.contains("sec/ret"), "{msg}");
                 assert!(msg.contains(expected), "{msg}");
             }
         }
