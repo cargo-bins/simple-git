@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/cargo-bins/simple-git/compare/v0.3.1...v0.3.2) - 2026-12-06
+
+### Fixed
+
+- reject userinfo in git:// and file:// URLs with it redacted ([#178](https://github.com/cargo-bins/simple-git/pull/178))
+
 ## [0.3.1](https://github.com/cargo-bins/simple-git/compare/v0.3.0...v0.3.1) - 2026-11-28
 
 ### Other
