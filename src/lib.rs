@@ -234,8 +234,8 @@ fn userinfo_range(url: &str) -> Option<Range<usize>> {
     Some(start..at)
 }
 
-/// `url` without the user name and password of an http(s) URL, and them as
-/// the credentials for the transport to send, as it would from the URL.
+/// Split the user name and password off an http(s) `url`, as credentials for
+/// the transport, which sends the same `Authorization` header the URL would.
 ///
 /// gix puts the URL it is given in some of its errors, e.g. when the git
 /// config has an invalid `http.*` value, password included.
@@ -254,6 +254,20 @@ fn take_credentials(mut url: Url) -> (Url, Option<Credentials>) {
             oauth_refresh_token: None,
         });
     (url, credentials)
+}
+
+/// Send `credentials`, taken from `url`, unless `url.<base>.insteadOf`
+/// rewrote `url`: git matches those rules against the URL with its user
+/// name and password, so they never applied to it before.
+fn set_credentials<T: gix::protocol::transport::client::blocking_io::Transport>(
+    connection: &mut remote::Connection<'_, '_, '_, T>,
+    url: &Url,
+    credentials: Credentials,
+) -> Result<(), gix::Error> {
+    if connection.remote().url(remote::Direction::Fetch) == Some(url) {
+        connection.transport_mut().set_credentials(credentials)?;
+    }
+    Ok(())
 }
 
 /// Which commit of a remote repository to check out, like the
@@ -362,7 +376,7 @@ impl Repository {
     ) -> Result<clone::PrepareFetch, gix::Error> {
         let (url, credentials) = take_credentials(url.0);
         let prepare = clone::PrepareFetch::new(
-            url,
+            url.clone(),
             path,
             kind,
             create::Options {
@@ -376,9 +390,7 @@ impl Repository {
         ));
         Ok(match credentials {
             Some(credentials) => prepare.configure_connection(move |connection| {
-                Ok(connection
-                    .transport_mut()
-                    .set_credentials(credentials.clone())?)
+                set_credentials(connection, &url, credentials.clone())
             }),
             None => prepare,
         })
@@ -584,12 +596,12 @@ impl Repository {
             // configured, and cargo fetches from the URL the same way.
             let (url, credentials) = take_credentials(url);
             let remote = repo
-                .remote_at(url)?
+                .remote_at(url.clone())?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
                 .with_fetch_tags(remote::fetch::Tags::None);
             let mut connection = remote.connect(remote::Direction::Fetch)?;
             if let Some(credentials) = credentials {
-                connection.transport_mut().set_credentials(credentials)?;
+                set_credentials(&mut connection, &url, credentials)?;
             }
             let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
