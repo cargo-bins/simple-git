@@ -169,10 +169,33 @@ impl FromStr for GitUrl {
     type Err = GitUrlParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Url::try_from(s)
-            .map(Self)
-            .map_err(|err| GitError::new(redact_parse_error(s, err)))
+        let url = Url::try_from(s).map_err(|err| GitError::new(redact_parse_error(s, err)))?;
+        // gix rejects these when connecting, but with the whole URL, password
+        // included, in its error. gix parses the userinfo of a file URL as
+        // part of its host.
+        let has_userinfo = url.user().is_some()
+            || url.password().is_some()
+            || url.host().is_some_and(|host| host.contains('@'));
+        if matches!(url.scheme, Scheme::Git | Scheme::File) && has_userinfo {
+            return Err(GitError::new(unused_userinfo_error(s, &url.scheme)));
+        }
+        Ok(Self(url))
     }
+}
+
+/// The error for a user name or password in a URL whose `scheme` never uses
+/// them, with the input's userinfo replaced.
+#[cold]
+fn unused_userinfo_error(s: &str, scheme: &Scheme) -> gix::Error {
+    let redacted = match userinfo_range(s) {
+        Some(userinfo) => format!("{}redacted{}", &s[..userinfo.start], &s[userinfo.end..]),
+        None => "redacted".to_owned(),
+    };
+    gix::error::Message::new(format!(
+        "The {scheme} protocol does not use a user name or password"
+    ))
+    .with_input(redacted)
+    .validation_error()
 }
 
 /// gix puts the whole input in its parse error, so a URL with a token or
@@ -734,6 +757,36 @@ mod tests {
                 assert!(!msg.contains("secret") && !msg.contains("sec ret"), "{msg}");
                 assert!(msg.contains(expected), "{msg}");
             }
+        }
+
+        // The git and file protocols never use a user name or password, and
+        // gix would put the whole URL in its error.
+        for (url, expected) in [
+            (
+                "git://user:secret@example.com/repo.git",
+                "git://redacted@example.com/repo.git",
+            ),
+            (
+                "git://secret@example.com/repo.git",
+                "git://redacted@example.com/repo.git",
+            ),
+            (
+                "file://user:secret@localhost/repo.git",
+                "file://redacted@localhost/repo.git",
+            ),
+        ] {
+            let err = url.parse::<GitUrl>().err().unwrap();
+            for msg in [err.to_string(), format!("{err:?}"), format!("{err:#}")] {
+                assert!(!msg.contains("secret"), "{msg}");
+                assert!(msg.contains(expected), "{msg}");
+            }
+        }
+        for url in [
+            "git://example.com/repo.git",
+            "file:///repo.git",
+            "file:///a@b/repo.git",
+        ] {
+            url.parse::<GitUrl>().unwrap();
         }
 
         // Without userinfo, the error keeps the input as it is.
