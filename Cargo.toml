@@ -35,8 +35,9 @@ features = [
 [features]
 default = ["zlib-sirocco"]
 
-# Inflate with sirocco instead of zlib-rs: faster at opt-level 3, slower
-# than zlib-rs (and a second inflate implementation) when built for size.
+# Inflate and deflate with sirocco instead of zlib-rs: faster at opt-level 3,
+# no faster when built for size (slower if zlib-rs keeps opt-level 3), and a
+# second implementation next to zlib-rs, which gix always links.
 zlib-sirocco = ["gix/zlib-sirocco"]
 
 rustls = ["gix/blocking-http-transport-reqwest-rust-tls"]
