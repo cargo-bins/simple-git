@@ -30,10 +30,16 @@ features = [
     "worktree-mutation",
     "sha1",
     "tracing",
-    "zlib-sirocco",
 ]
 
 [features]
+default = ["zlib-sirocco"]
+
+# Inflate and deflate with sirocco instead of zlib-rs: faster at opt-level 3,
+# no faster when built for size (slower if zlib-rs keeps opt-level 3), and a
+# second implementation next to zlib-rs, which gix always links.
+zlib-sirocco = ["gix/zlib-sirocco"]
+
 rustls = ["gix/blocking-http-transport-reqwest-rust-tls"]
 native-tls = ["gix/blocking-http-transport-reqwest-native-tls"]
 
