@@ -7,6 +7,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::atomic::AtomicBool,
+    sync::Arc,
 };
 
 use gix::{
@@ -19,7 +20,7 @@ use gix::{
 use tracing::debug;
 
 mod http;
-pub use http::ConfigureHttpClient;
+pub use http::{HttpBody, HttpClient};
 
 mod progress_tracing;
 use progress_tracing::TracingProgress;
@@ -417,7 +418,7 @@ impl Repository {
     ///
     /// For anything but [`GitReference::DefaultBranch`], `HEAD` is detached.
     ///
-    /// `configure_http` is only used if `url` is an HTTP(S) one.
+    /// `http_client` is only used if `url` is an HTTP(S) one.
     ///
     /// WARNING: This is a blocking operation, if you want to use it in
     /// async context then you must wrap the call in [`tokio::task::spawn_blocking`].
@@ -428,22 +429,22 @@ impl Repository {
         url: GitUrl,
         path: &Path,
         reference: GitReference<'_>,
-        configure_http: Option<ConfigureHttpClient>,
+        http_client: Option<Arc<dyn HttpClient>>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Self, GitError> {
         fn inner(
             url: GitUrl,
             path: &Path,
             fetch: Fetch<'_>,
-            configure_http: Option<ConfigureHttpClient>,
+            http_client: Option<Arc<dyn HttpClient>>,
             should_interrupt: &AtomicBool,
         ) -> Result<gix::Repository, gix::Error> {
             let mut progress = TracingProgress::new("Cloning with worktree");
 
             let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
-            if let Some(configure_http) = configure_http {
+            if let Some(client) = http_client {
                 prepare = prepare.configure_connection(move |connection| {
-                    http::configure_connection(connection, &configure_http)
+                    http::use_client(connection, client.clone())
                 });
             }
             match &fetch {
@@ -491,7 +492,7 @@ impl Repository {
             url,
             path,
             Fetch::new(reference),
-            configure_http,
+            http_client,
             should_interrupt,
         )
         .map(|repo| Self(repo.into()))
@@ -548,7 +549,7 @@ impl Repository {
     /// this is usually much cheaper than cloning again. Objects that are no
     /// longer reachable are not removed.
     ///
-    /// `configure_http` is only used if `url` is an HTTP(S) one.
+    /// `http_client` is only used if `url` is an HTTP(S) one.
     ///
     /// Returns `true` if a pack was received, `false` if the local repository
     /// already had everything.
@@ -562,14 +563,14 @@ impl Repository {
         &self,
         url: GitUrl,
         shallow: bool,
-        configure_http: Option<ConfigureHttpClient>,
+        http_client: Option<Arc<dyn HttpClient>>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<bool, GitError> {
         fn inner(
             this: &Repository,
             url: Url,
             shallow: bool,
-            configure_http: Option<ConfigureHttpClient>,
+            http_client: Option<Arc<dyn HttpClient>>,
             should_interrupt: &AtomicBool,
         ) -> Result<bool, gix::Error> {
             let mut repo = this.0.to_thread_local();
@@ -589,8 +590,8 @@ impl Repository {
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
                 .with_fetch_tags(remote::fetch::Tags::None);
             let mut connection = remote.connect(remote::Direction::Fetch)?;
-            if let Some(configure_http) = &configure_http {
-                http::configure_connection(&mut connection, configure_http)?;
+            if let Some(client) = http_client {
+                http::use_client(&mut connection, client)?;
             }
             let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
@@ -633,7 +634,7 @@ impl Repository {
             self,
             url.0,
             shallow,
-            configure_http,
+            http_client,
             cancellation_token
                 .as_ref()
                 .map(GitCancellationToken::get_atomic)
