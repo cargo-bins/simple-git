@@ -29,19 +29,20 @@ use http::{
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
 /// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
-/// the proxy or whether redirects are followed, is up to the client. Version 2
-/// of git's protocol is asked for, whatever `protocol.version` is.
+/// the proxy, is up to the client. Version 2 of git's protocol is asked for,
+/// whatever `protocol.version` is.
 pub trait HttpClient: Send + Sync {
     /// Send `request` and wait for the headers of the response, whatever its
     /// status is. Also returns the url that answered, after redirects.
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
     /// sending the headers of `request` to another host, at least not
-    /// `Authorization`. A redirect that isn't safe is refused afterwards, so
-    /// no other request goes there, but `request` already did.
+    /// `Authorization`. A redirect of a POST, to HTTP, or to another host if
+    /// there is a `http.extraHeader`, is refused afterwards, so no other
+    /// request goes there, but `request` already did.
     ///
     /// The headers of `request` are marked sensitive, since any of them may
-    /// have credentials, while its url never does.
+    /// have credentials, while its url only does if a redirect put them there.
     ///
     /// This blocks, so it is only called where the function that was given
     /// the client may block.
@@ -149,15 +150,16 @@ impl Backend {
                             // Without its credentials or query, if it has any.
                             let to = new_url.parse::<Uri>().unwrap_or_default();
                             io::Error::other(format!(
-                                "refusing to follow the redirect of the repository to {}",
-                                to.host().unwrap_or("an invalid url")
+                                "refusing to follow the redirect of the repository to {}://{}",
+                                to.scheme_str().unwrap_or("<invalid>"),
+                                to.host().unwrap_or("<invalid>")
                             ))
                         })?;
                     *lock(&redirected) = Some(base_url.to_owned());
                 }
 
                 let (parts, body) = response.into_parts();
-                let lines = header_lines(&parts)?;
+                let lines = header_lines(&url, &parts)?;
                 *lock(&response_body) = Some(body);
                 Ok(Box::new(Cursor::new(lines)))
             }),
@@ -209,7 +211,7 @@ impl Http for Backend {
 }
 
 /// The headers of a response as lines, or the error gix expects for its status.
-fn header_lines(parts: &Parts) -> io::Result<Vec<u8>> {
+fn header_lines(url: &str, parts: &Parts) -> io::Result<Vec<u8>> {
     if parts.status == StatusCode::UNAUTHORIZED {
         // gix asks for credentials and tries again.
         return Err(io::Error::new(
@@ -225,9 +227,16 @@ fn header_lines(parts: &Parts) -> io::Result<Vec<u8>> {
         ));
     }
     if !parts.status.is_success() {
+        // A redirect may have put credentials in it.
+        let url = url.parse::<Uri>().unwrap_or_default();
+        let host = url.authority().map_or("", |authority| {
+            authority.as_str().rsplit('@').next().unwrap_or_default()
+        });
         return Err(io::Error::other(format!(
-            "Received HTTP status {}",
-            parts.status
+            "Received HTTP status {} for {}://{host}{}",
+            parts.status,
+            url.scheme_str().unwrap_or_default(),
+            url.path()
         )));
     }
     let mut lines = Vec::new();
@@ -240,8 +249,8 @@ fn header_lines(parts: &Parts) -> io::Result<Vec<u8>> {
     Ok(lines)
 }
 
-/// Not from HTTPS to HTTP. Like gix, `http.extraHeader` is for one host only,
-/// while gix drops the credentials itself for another one.
+/// Not from HTTPS to HTTP. `http.extraHeader` is for one origin only, while gix
+/// drops the credentials itself for another one.
 fn is_safe_redirect(from: &str, to: &str, has_extra_headers: bool) -> bool {
     let (Ok(from), Ok(to)) = (
         gix::url::parse(from.as_bytes().as_bstr()),

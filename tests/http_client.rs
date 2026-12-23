@@ -8,7 +8,7 @@ use std::{
 
 use http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
-    HeaderMap, Request, Response,
+    HeaderMap, Request, Response, StatusCode,
 };
 use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, Repository};
 
@@ -18,6 +18,8 @@ struct Server {
     dir: PathBuf,
     /// Where the first request is redirected to.
     redirect: Option<&'static str>,
+    /// The status of each response.
+    status: StatusCode,
     /// Redirect the second request, which is a POST, instead.
     redirect_post: bool,
     /// The url and headers of each request.
@@ -60,6 +62,7 @@ impl HttpClient for Server {
 
         let body: HttpBody = Box::new(Cursor::new(body));
         let response = Response::builder()
+            .status(self.status)
             .header(
                 CONTENT_TYPE,
                 format!("application/x-git-upload-pack-{kind}"),
@@ -90,6 +93,7 @@ fn server(redirect: Option<&'static str>) -> (tempfile::TempDir, Arc<Server>) {
     let server = Server {
         dir: dir.path().join(".git"),
         redirect,
+        status: StatusCode::OK,
         redirect_post: false,
         requests: Mutex::default(),
     };
@@ -188,11 +192,14 @@ fn follows_a_redirect_of_the_repository() {
 
 #[test]
 fn refuses_a_redirect_to_http() {
-    let (_upstream, server) = server(Some("http://git.invalid/repo"));
+    let (_upstream, server) = server(Some("http://user:pass@git.invalid/repo"));
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path()).unwrap();
-    repo.fetch_head(url(), true, Some(server.clone()), None)
+    let err = repo
+        .fetch_head(url(), true, Some(server.clone()), None)
         .unwrap_err();
+    let err = format!("{err:?}");
+    assert!(err.ends_with("to http://git.invalid)"), "{err}");
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
@@ -248,4 +255,20 @@ fn does_not_send_extra_headers_to_another_host() {
         assert_eq!(result.is_ok(), requests == 3);
         assert_eq!(server.requests.lock().unwrap().len(), requests);
     }
+}
+
+#[test]
+fn names_the_url_of_a_failed_request() {
+    let (_upstream, mut server) = server(None);
+    Arc::get_mut(&mut server).unwrap().status = StatusCode::NOT_FOUND;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let err = repo
+        .fetch_head(url(), true, Some(server), None)
+        .unwrap_err();
+    let err = format!("{err:?}");
+    assert!(
+        err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo/info/refs)"),
+        "{err}"
+    );
 }
