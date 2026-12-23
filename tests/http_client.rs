@@ -1,0 +1,207 @@
+use std::{
+    fs, io,
+    io::{Cursor, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+use http::{
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    HeaderMap, Request, Response,
+};
+use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, Repository};
+
+/// Answers for the repository at `dir` like a git server would, without any
+/// network.
+struct Server {
+    dir: PathBuf,
+    /// Where the first request is redirected to.
+    redirect: Option<&'static str>,
+    /// The url and headers of each request.
+    requests: Mutex<Vec<(String, HeaderMap)>>,
+}
+
+impl HttpClient for Server {
+    fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
+        let mut url = request.uri().to_string();
+        let mut requests = self.requests.lock().unwrap();
+        requests.push((url.clone(), request.headers().clone()));
+
+        let protocol = request.headers()["git-protocol"].to_str().unwrap();
+        let mut command = Command::new("git");
+        command
+            .args(["upload-pack", "--stateless-rpc"])
+            .env("GIT_PROTOCOL", protocol)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let (kind, mut body) = if url.ends_with("/info/refs?service=git-upload-pack") {
+            if let (Some(base), 1) = (self.redirect, requests.len()) {
+                url = format!("{base}/info/refs?service=git-upload-pack");
+            }
+            command.arg("--http-backend-info-refs");
+            (
+                "advertisement",
+                b"001e# service=git-upload-pack\n0000".to_vec(),
+            )
+        } else {
+            assert!(url.ends_with("/git-upload-pack"), "{url}");
+            ("result", Vec::new())
+        };
+
+        let mut child = command.arg(&self.dir).spawn()?;
+        child.stdin.take().unwrap().write_all(request.body())?;
+        body.extend(child.wait_with_output()?.stdout);
+
+        let body: HttpBody = Box::new(Cursor::new(body));
+        let response = Response::builder()
+            .header(
+                CONTENT_TYPE,
+                format!("application/x-git-upload-pack-{kind}"),
+            )
+            .body(body)
+            .unwrap();
+        Ok((url, response))
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    assert!(Command::new("git")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn server(redirect: Option<&'static str>) -> (tempfile::TempDir, Arc<Server>) {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    fs::write(dir.path().join("file"), "content").unwrap();
+    git(dir.path(), &["add", "file"]);
+    git(dir.path(), &["commit", "-q", "-m", "commit"]);
+    git(dir.path(), &["tag", "v1"]);
+    let server = Server {
+        dir: dir.path().join(".git"),
+        redirect,
+        requests: Mutex::default(),
+    };
+    (dir, Arc::new(server))
+}
+
+const URL: &str = "https://git.invalid/repo";
+
+fn url() -> GitUrl {
+    URL.parse().unwrap()
+}
+
+#[test]
+fn clones_with_the_client() {
+    for reference in [GitReference::DefaultBranch, GitReference::Tag("v1")] {
+        let (_upstream, server) = server(None);
+        let dest = tempfile::tempdir().unwrap();
+        Repository::shallow_clone_reference(
+            url(),
+            dest.path(),
+            reference,
+            Some(server.clone()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.path().join("file")).unwrap(),
+            "content"
+        );
+        for (url, _) in &*server.requests.lock().unwrap() {
+            assert!(url.starts_with(URL), "{url}");
+        }
+    }
+}
+
+#[test]
+fn fetches_with_the_client() {
+    let (_upstream, server) = server(None);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    for received_pack in [true, false] {
+        assert_eq!(
+            repo.fetch_head(url(), true, Some(server.clone()), None)
+                .unwrap(),
+            received_pack
+        );
+    }
+}
+
+#[test]
+fn keeps_extra_headers_of_the_git_config() {
+    let (_upstream, server) = server(None);
+    let dir = tempfile::tempdir().unwrap();
+    Repository::init(dir.path()).unwrap();
+    git(dir.path(), &["config", "http.extraHeader", "X-Test: 1"]);
+    Repository::open(dir.path())
+        .unwrap()
+        .fetch_head(url(), true, Some(server.clone()), None)
+        .unwrap();
+    for (_, headers) in &*server.requests.lock().unwrap() {
+        assert_eq!(headers["x-test"], "1");
+    }
+}
+
+#[test]
+fn sends_the_password_of_the_url() {
+    let (_upstream, server) = server(None);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let url = "https://user:pass@git.invalid/repo".parse().unwrap();
+    repo.fetch_head(url, true, Some(server.clone()), None)
+        .unwrap();
+    for (url, headers) in &*server.requests.lock().unwrap() {
+        assert!(url.starts_with(URL), "{url}");
+        assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+        assert!(headers[AUTHORIZATION].is_sensitive());
+    }
+}
+
+#[test]
+fn follows_a_redirect_of_the_repository() {
+    let (_upstream, server) = server(Some("https://moved.invalid/new"));
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let url = "https://user:pass@git.invalid/repo".parse().unwrap();
+    repo.fetch_head(url, true, Some(server.clone()), None)
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.len() > 1);
+    for (url, headers) in &requests[1..] {
+        assert_eq!(url, "https://moved.invalid/new/git-upload-pack");
+        // Not for another host.
+        assert!(!headers.contains_key(AUTHORIZATION));
+    }
+}
+
+#[test]
+fn refuses_a_redirect_to_http() {
+    let (_upstream, server) = server(Some("http://git.invalid/repo"));
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    repo.fetch_head(url(), true, Some(server.clone()), None)
+        .unwrap_err();
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+/// The client may spell the same url in another way, which isn't a redirect.
+#[test]
+fn keeps_the_password_for_the_same_host() {
+    let (_upstream, server) = server(Some(URL));
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let url = "https://user:pass@git.invalid:443/repo".parse().unwrap();
+    repo.fetch_head(url, true, Some(server.clone()), None)
+        .unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.len() > 1);
+    for (_, headers) in &*requests {
+        assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+    }
+}
