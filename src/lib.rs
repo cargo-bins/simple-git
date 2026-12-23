@@ -360,6 +360,9 @@ impl Repository {
     ///
     /// Progress is logged every 0.5s when called within a tokio runtime, and
     /// only once otherwise.
+    ///
+    /// The HTTP client can't be configured, unlike with
+    /// [`Repository::fetch_head`].
     pub fn shallow_clone_bare(
         url: GitUrl,
         path: &Path,
@@ -388,6 +391,9 @@ impl Repository {
     ///
     /// Progress is logged every 0.5s when called within a tokio runtime, and
     /// only once otherwise.
+    ///
+    /// The HTTP client can't be configured, unlike with
+    /// [`Repository::shallow_clone_reference`].
     pub fn shallow_clone(
         url: GitUrl,
         path: &Path,

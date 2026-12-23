@@ -1,9 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use gix::{
-    bstr::BStr,
-    protocol::transport::client::blocking_io::{http, Transport},
-    remote::{Connection, Direction},
+    bstr::ByteSlice,
+    protocol::transport::client::{
+        blocking_io::{http, Transport},
+        TransportWithoutIO,
+    },
+    remote::Connection,
 };
 use reqwest::blocking::ClientBuilder;
 
@@ -12,22 +15,24 @@ use reqwest::blocking::ClientBuilder;
 ///
 /// gix's reqwest backend takes none of these from the git configuration
 /// (`http.proxy`, `http.sslCAInfo`, ...).
+///
+/// gix sets the redirect policy and the `User-Agent` itself, so changing
+/// these has no effect. It is called on a thread of gix, where a panic would
+/// panic the caller too, so do what can fail before making it, e.g. loading a
+/// certificate.
 pub type ConfigureHttpClient = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync>;
 
 pub(crate) fn configure_connection(
     connection: &mut Connection<'_, '_, '_, Box<dyn Transport + Send>>,
     configure_http: &ConfigureHttpClient,
 ) -> Result<(), gix::Error> {
+    let url = connection.transport_mut().to_url().into_owned();
     let remote = connection.remote();
-    let Some(url) = remote.url(Direction::Fetch) else {
-        return Ok(());
-    };
     // What gix uses by default, from the git configuration. `None` for a
     // remote that is not an HTTP(S) one.
-    let Some(mut options) = remote.repo().transport_options(
-        BStr::new(&url.to_bstring()),
-        remote.name().map(|name| name.as_bstr()),
-    )?
+    let Some(mut options) = remote
+        .repo()
+        .transport_options(url.as_bstr(), remote.name().map(|name| name.as_bstr()))?
     else {
         return Ok(());
     };
