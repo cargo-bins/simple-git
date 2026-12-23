@@ -18,6 +18,8 @@ struct Server {
     dir: PathBuf,
     /// Where the first request is redirected to.
     redirect: Option<&'static str>,
+    /// Redirect the second request, which is a POST, instead.
+    redirect_post: bool,
     /// The url and headers of each request.
     requests: Mutex<Vec<(String, HeaderMap)>>,
 }
@@ -36,7 +38,7 @@ impl HttpClient for Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let (kind, mut body) = if url.ends_with("/info/refs?service=git-upload-pack") {
-            if let (Some(base), 1) = (self.redirect, requests.len()) {
+            if let (Some(base), 1, false) = (self.redirect, requests.len(), self.redirect_post) {
                 url = format!("{base}/info/refs?service=git-upload-pack");
             }
             command.arg("--http-backend-info-refs");
@@ -46,6 +48,9 @@ impl HttpClient for Server {
             )
         } else {
             assert!(url.ends_with("/git-upload-pack"), "{url}");
+            if let (Some(base), 2, true) = (self.redirect, requests.len(), self.redirect_post) {
+                url = format!("{base}/git-upload-pack");
+            }
             ("result", Vec::new())
         };
 
@@ -85,6 +90,7 @@ fn server(redirect: Option<&'static str>) -> (tempfile::TempDir, Arc<Server>) {
     let server = Server {
         dir: dir.path().join(".git"),
         redirect,
+        redirect_post: false,
         requests: Mutex::default(),
     };
     (dir, Arc::new(server))
@@ -203,5 +209,43 @@ fn keeps_the_password_for_the_same_host() {
     assert!(requests.len() > 1);
     for (_, headers) in &*requests {
         assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+    }
+}
+
+/// Else the next request would have the password, for another host.
+#[test]
+fn refuses_a_redirect_of_a_later_request() {
+    let (_upstream, mut server) = server(Some("https://moved.invalid/new"));
+    Arc::get_mut(&mut server).unwrap().redirect_post = true;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path()).unwrap();
+    let url = "https://user:pass@git.invalid/repo".parse().unwrap();
+    repo.fetch_head(url, true, Some(server.clone()), None)
+        .unwrap_err();
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+/// `http.extraHeader` often has a token.
+#[test]
+fn does_not_send_extra_headers_to_another_host() {
+    for (redirect, requests) in [
+        ("https://moved.invalid/new", 1),
+        ("https://git.invalid/new", 3),
+    ] {
+        let (_upstream, server) = server(Some(redirect));
+        let dir = tempfile::tempdir().unwrap();
+        Repository::init(dir.path()).unwrap();
+        git(
+            dir.path(),
+            &["config", "http.extraHeader", "Authorization: Bearer token"],
+        );
+        let result = Repository::open(dir.path()).unwrap().fetch_head(
+            url(),
+            true,
+            Some(server.clone()),
+            None,
+        );
+        assert_eq!(result.is_ok(), requests == 3);
+        assert_eq!(server.requests.lock().unwrap().len(), requests);
     }
 }
