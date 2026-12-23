@@ -20,6 +20,11 @@ tokio = { version = "1.37.0", features = [
 ], default-features = false }
 tracing = "0.1.44"
 
+# Part of the public API: must be the version gix-transport uses.
+reqwest = { version = "0.13.4", default-features = false, features = [
+    "blocking",
+] }
+
 [dependencies.gix]
 version = "0.91.0"
 default-features = false

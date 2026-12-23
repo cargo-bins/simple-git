@@ -39,7 +39,7 @@ fn open_and_fetch(url: &GitUrl, path: &Path, shallow: bool) -> (Repository, bool
         Repository::init(path)
     }
     .unwrap();
-    let received_pack = repo.fetch_head(url.clone(), shallow, None).unwrap();
+    let received_pack = repo.fetch_head(url.clone(), shallow, None, None).unwrap();
     (repo, received_pack)
 }
 

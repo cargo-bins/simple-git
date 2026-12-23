@@ -18,6 +18,9 @@ use gix::{
 };
 use tracing::debug;
 
+mod http;
+pub use http::ConfigureHttpClient;
+
 mod progress_tracing;
 use progress_tracing::TracingProgress;
 
@@ -390,7 +393,13 @@ impl Repository {
         path: &Path,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Self, GitError> {
-        Self::shallow_clone_reference(url, path, GitReference::DefaultBranch, cancellation_token)
+        Self::shallow_clone_reference(
+            url,
+            path,
+            GitReference::DefaultBranch,
+            None,
+            cancellation_token,
+        )
     }
 
     /// Clone `url` to `path` with a worktree checked out at `reference`.
@@ -402,6 +411,8 @@ impl Repository {
     ///
     /// For anything but [`GitReference::DefaultBranch`], `HEAD` is detached.
     ///
+    /// `configure_http` is only used if `url` is an HTTP(S) one.
+    ///
     /// WARNING: This is a blocking operation, if you want to use it in
     /// async context then you must wrap the call in [`tokio::task::spawn_blocking`].
     ///
@@ -411,17 +422,24 @@ impl Repository {
         url: GitUrl,
         path: &Path,
         reference: GitReference<'_>,
+        configure_http: Option<ConfigureHttpClient>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Self, GitError> {
         fn inner(
             url: GitUrl,
             path: &Path,
             fetch: Fetch<'_>,
+            configure_http: Option<ConfigureHttpClient>,
             should_interrupt: &AtomicBool,
         ) -> Result<gix::Repository, gix::Error> {
             let mut progress = TracingProgress::new("Cloning with worktree");
 
             let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
+            if let Some(configure_http) = configure_http {
+                prepare = prepare.configure_connection(move |connection| {
+                    http::configure_connection(connection, &configure_http)
+                });
+            }
             match &fetch {
                 Fetch::DefaultBranch => {}
                 Fetch::Revision(revision) => {
@@ -463,9 +481,15 @@ impl Repository {
             None => &AtomicBool::new(false),
         };
 
-        inner(url, path, Fetch::new(reference), should_interrupt)
-            .map(|repo| Self(repo.into()))
-            .map_err(GitError::new)
+        inner(
+            url,
+            path,
+            Fetch::new(reference),
+            configure_http,
+            should_interrupt,
+        )
+        .map(|repo| Self(repo.into()))
+        .map_err(GitError::new)
     }
 
     /// Open an existing repository at `path`, e.g. one created by
@@ -518,6 +542,8 @@ impl Repository {
     /// this is usually much cheaper than cloning again. Objects that are no
     /// longer reachable are not removed.
     ///
+    /// `configure_http` is only used if `url` is an HTTP(S) one.
+    ///
     /// Returns `true` if a pack was received, `false` if the local repository
     /// already had everything.
     ///
@@ -530,12 +556,14 @@ impl Repository {
         &self,
         url: GitUrl,
         shallow: bool,
+        configure_http: Option<ConfigureHttpClient>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<bool, GitError> {
         fn inner(
             this: &Repository,
             url: Url,
             shallow: bool,
+            configure_http: Option<ConfigureHttpClient>,
             should_interrupt: &AtomicBool,
         ) -> Result<bool, gix::Error> {
             let mut repo = this.0.to_thread_local();
@@ -550,12 +578,15 @@ impl Repository {
 
             // An anonymous remote, as cargo's index clones have no `origin`
             // configured, and cargo fetches from the URL the same way.
-            let prepare = repo
+            let remote = repo
                 .remote_at(url)?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
-                .with_fetch_tags(remote::fetch::Tags::None)
-                .connect(remote::Direction::Fetch)?
-                .prepare_fetch(&mut progress, Default::default())?;
+                .with_fetch_tags(remote::fetch::Tags::None);
+            let mut connection = remote.connect(remote::Direction::Fetch)?;
+            if let Some(configure_http) = &configure_http {
+                http::configure_connection(&mut connection, configure_http)?;
+            }
+            let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
             // A shallow fetch always negotiates and receives a pack, even
             // if the remote `HEAD` has not moved, so check that first.
@@ -596,6 +627,7 @@ impl Repository {
             self,
             url.0,
             shallow,
+            configure_http,
             cancellation_token
                 .as_ref()
                 .map(GitCancellationToken::get_atomic)
