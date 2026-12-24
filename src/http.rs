@@ -58,11 +58,13 @@ pub trait HttpClient: Send + Sync {
     /// The future runs in a task on the tokio runtime that the git operation is
     /// called on.
     ///
-    /// The body is polled by the thread of the operation. A timer in it, e.g. the
-    /// read timeout of reqwest, panics if the runtime shuts down meanwhile, unless
-    /// the [`GitCancellationToken`] of the operation is cancelled before, e.g. by
+    /// The body is polled by the thread of the operation, until its
+    /// [`GitCancellationToken`] is cancelled. A timer in the body, e.g. the read
+    /// timeout of reqwest, panics when polled after the runtime has shut down. To
+    /// make that unlikely, hold
     /// [`cancel_on_drop`](GitCancellationToken::cancel_on_drop) in the task that
-    /// waits for the operation. The body has to end or fail then.
+    /// waits for the operation: a runtime drops its tasks before it stops its
+    /// timers. The body has to end or fail when the runtime shuts down.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError).
     fn send(
@@ -275,15 +277,19 @@ impl Read for Reader {
         if let Some(response) = self.response.take() {
             self.part = Some(response.blocking_recv().map_err(|_| cancelled())??);
         }
-        let mut part = self.part.take().ok_or_else(cancelled)?;
+        // Put back unless reading it fails: that error is returned as it is, once.
+        let mut part = self
+            .part
+            .take()
+            .ok_or_else(|| io::Error::other("response already failed"))?;
         let len = part.read(buf)?;
         self.part = Some(part);
         Ok(len)
     }
 }
 
-/// The body of a response, until the operation is cancelled: polling a timer
-/// panics once the runtime has shut down.
+/// The body of a response, until the operation is cancelled, see
+/// [`HttpClient::send`].
 struct Body {
     inner: HttpBody,
     cancellation_token: GitCancellationToken,
@@ -298,7 +304,10 @@ impl AsyncRead for Body {
         if self.cancellation_token.get_atomic().load(Relaxed) {
             return Poll::Ready(Err(io::Error::other("cancelled")));
         }
-        self.inner.as_mut().poll_read(cx, buf).map_err(hide_kind)
+        self.inner
+            .as_mut()
+            .poll_read(cx, buf)
+            .map_err(to_other_kind)
     }
 }
 
@@ -346,7 +355,7 @@ impl Request {
             .client
             .send(self.url.clone(), headers, self.body.take())
             .await
-            .map_err(hide_kind)?;
+            .map_err(to_other_kind)?;
         let new_url = &response.url;
         let mut base_url = parse_url(&self.base_url)?;
         if *new_url != self.url {
@@ -400,10 +409,11 @@ impl Request {
     }
 }
 
-/// Hide the kind of an error of the client, as gix acts on some instead of
-/// returning the error: it takes `PermissionDenied` for a 401, reads on after
-/// `Interrupted` and may take `UnexpectedEof` for a response without a pack.
-fn hide_kind(err: io::Error) -> io::Error {
+/// Make the kind of an error of the client `Other`, as gix acts on some kinds
+/// instead of returning the error: it takes `PermissionDenied` for a 401, reads
+/// on after `Interrupted` and may take `UnexpectedEof` for a response without a
+/// pack.
+fn to_other_kind(err: io::Error) -> io::Error {
     io::Error::other(err)
 }
 
@@ -434,7 +444,8 @@ fn header_lines(headers: &HeaderMap) -> Vec<u8> {
     lines
 }
 
-/// Like gix, skip a line of `http.extraHeader` that isn't a header.
+/// Like gix, skip a line of `http.extraHeader` that isn't a header. Only the
+/// value may have spaces around it.
 fn append_header(headers: &mut HeaderMap, line: &str) {
     if let Some((name, value)) = line.split_once(':') {
         if let (Ok(name), Ok(mut value)) = (
