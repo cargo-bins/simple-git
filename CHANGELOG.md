@@ -6,12 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0](https://github.com/cargo-bins/simple-git/compare/v0.3.3...v0.4.0) - 2026-12-24
+## [0.3.4](https://github.com/cargo-bins/simple-git/compare/v0.3.3...v0.3.4) - 2026-12-24
 
 ### Added
 
-- [**breaking**] Give the errors of a `GitError` to the caller ([#194](https://github.com/cargo-bins/simple-git/pull/194))
-- [**breaking**] Let callers pass in the HTTP client ([#192](https://github.com/cargo-bins/simple-git/pull/192))
+- Give the errors of a `GitError` to the caller ([#194](https://github.com/cargo-bins/simple-git/pull/194))
+- Let callers pass in the HTTP client ([#192](https://github.com/cargo-bins/simple-git/pull/192))
 
 ### Other
 
