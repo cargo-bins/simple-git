@@ -1,6 +1,7 @@
 use std::{
     any::Any,
     io::{self, Read, Write},
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
 };
@@ -15,6 +16,7 @@ use gix::{
         AuthenticationRequired, Credentials, TransportWithoutIO,
     },
     remote::{Connection, Direction},
+    trace::in_thread,
     url::Scheme,
     utils::io::pipe,
     Url,
@@ -43,7 +45,12 @@ pub trait HttpClient: Send + Sync {
     /// The headers of `request` are marked sensitive, since any of them may
     /// have credentials, while its url only does if a redirect put them there.
     ///
-    /// This may block: each call is made on a thread of its own.
+    /// This may block: each call is made on a thread of its own, which also
+    /// reads the body.
+    ///
+    /// The error of either is a [`source`](std::error::Error::source) of the
+    /// [`GitError`](crate::GitError), as the same [`io::Error`] unless its kind
+    /// is [`io::ErrorKind::PermissionDenied`], then in another one.
     fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)>;
 }
 
@@ -133,7 +140,9 @@ impl Backend {
         let (post_body, request_body) = pipe::unidirectional(0);
         let (headers_tx, headers) = pipe::unidirectional(0);
         let (body_tx, body) = pipe::unidirectional(0);
-        thread::spawn(move || exchange.run(request_body, headers_tx, body_tx));
+        thread::spawn(in_thread(move || {
+            exchange.run(request_body, headers_tx, body_tx)
+        }));
         PostResponse {
             post_body,
             headers,
@@ -200,7 +209,10 @@ impl Exchange {
         mut headers_tx: pipe::Writer,
         mut body_tx: pipe::Writer,
     ) {
-        let mut response = match self.send(&mut request_body) {
+        // Else gix would only say that the headers of the response are missing.
+        let result = catch_unwind(AssertUnwindSafe(|| self.send(&mut request_body)))
+            .unwrap_or_else(|_| Err(io::Error::other("the HTTP client panicked")));
+        let mut response = match result {
             Ok(response) => response,
             Err(err) => return drop(headers_tx.channel.send(Err(err))),
         };
@@ -212,7 +224,7 @@ impl Exchange {
         }
         drop(headers_tx);
         if let Err(err) = io::copy(response.body_mut(), &mut body_tx) {
-            let _ = body_tx.channel.send(Err(err));
+            let _ = body_tx.channel.send(Err(client_error(err)));
         }
     }
 
@@ -227,7 +239,7 @@ impl Exchange {
         *request.uri_mut() = url.parse().map_err(io::Error::other)?;
         *request.headers_mut() = self.headers;
 
-        let (new_url, response) = self.client.send(request)?;
+        let (new_url, response) = self.client.send(request).map_err(client_error)?;
         let mut base_url = parse_url(&self.base_url)?;
         if new_url != url {
             // A redirect may have put a secret in the query.
@@ -269,6 +281,15 @@ impl Exchange {
             )));
         }
         Ok(response)
+    }
+}
+
+/// gix takes `PermissionDenied` for a 401, so it would ask for credentials and
+/// drop the error.
+fn client_error(err: io::Error) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => io::Error::other(err),
+        _ => err,
     }
 }
 

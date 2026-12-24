@@ -1,6 +1,8 @@
 use std::{
+    error::Error,
     fs, io,
     io::{Cursor, Write},
+    iter,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -272,4 +274,72 @@ fn names_the_url_of_a_failed_request() {
         err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo)"),
         "{err}"
     );
+}
+
+/// Fails to send a request, or to read the body of the response.
+struct Fails {
+    send: bool,
+    kind: io::ErrorKind,
+}
+
+impl Fails {
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, "expected by this test")
+    }
+}
+
+impl HttpClient for Fails {
+    fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
+        if self.send {
+            return Err(self.error());
+        }
+        let response = Response::builder()
+            .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
+            .body(Box::new(Fails { ..*self }) as HttpBody)
+            .unwrap();
+        Ok((request.uri().to_string(), response))
+    }
+}
+
+impl io::Read for Fails {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(self.error())
+    }
+}
+
+#[test]
+fn keeps_the_error_of_the_client() {
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::PermissionDenied] {
+        for send in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = Repository::init(dir.path())
+                .unwrap()
+                .with_http_client(Arc::new(Fails { send, kind }));
+            let err = repo.fetch_head(url(), true, None).unwrap_err();
+            let err = iter::successors(Some(&err as &(dyn Error + 'static)), |&err| err.source())
+                .find_map(|err| err.downcast_ref::<io::Error>())
+                .unwrap();
+            assert_eq!(err.to_string(), "expected by this test");
+            // gix takes `PermissionDenied` for a 401.
+            assert_eq!(err.kind() == kind, kind == io::ErrorKind::TimedOut);
+        }
+    }
+}
+
+#[test]
+fn reports_a_panic_of_the_client() {
+    struct Panics;
+    impl HttpClient for Panics {
+        fn send(&self, _: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
+            panic!("expected by this test")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(Arc::new(Panics));
+    let err = repo.fetch_head(url(), true, None).unwrap_err();
+    let err = format!("{err:?}");
+    assert!(err.ends_with("the HTTP client panicked)"), "{err}");
 }
