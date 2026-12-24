@@ -1,6 +1,11 @@
-use std::panic;
+use std::{
+    error::Error,
+    fmt, io,
+    panic::{self, Location},
+    sync::Arc,
+};
 
-use gix::Error as GixError;
+use gix::{error::ClassificationMarker, Error as GixError, Exn};
 use thiserror::Error as ThisError;
 
 #[derive(Debug, ThisError)]
@@ -11,6 +16,97 @@ impl GitError {
     pub(crate) fn new(err: GixError) -> Self {
         Self(Box::new(err))
     }
+
+    /// Take back the error of the [`HttpClient`](crate::HttpClient) that caused
+    /// this one, as the client returned it, or `Err(self)` if there is none.
+    pub fn into_http_client_error(self) -> Result<io::Error, Self> {
+        let Some(HttpClientError(err)) = self.0.downcast_any_ref() else {
+            return Err(self);
+        };
+        let err = err.clone();
+        // It has the only other reference.
+        drop(self);
+        Ok(Arc::into_inner(err).unwrap())
+    }
+
+    /// Convert the tree of errors, e.g. into that of another error library:
+    /// `f` gets each error with what it returned for those that caused it, and
+    /// what it returns for the root is returned.
+    pub fn fold<T>(self, mut f: impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
+        fn inner<T>(mut exn: Exn, f: &mut impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
+            let children = exn.drain_children().map(|exn| inner(exn, f)).collect();
+            f(GitErrorFrame(exn), children)
+        }
+
+        inner(self.0.into_exn(), &mut f)
+    }
+}
+
+/// An error in the tree of a [`GitError`], without those that caused it, except
+/// for its own [`source`](Error::source).
+pub struct GitErrorFrame(Exn);
+
+impl GitErrorFrame {
+    /// The error itself, to downcast it.
+    pub fn error(&self) -> &(dyn Error + 'static) {
+        let err = self.0.frame().error();
+        // Only a tag on its source, with the same message.
+        err.downcast_ref::<ClassificationMarker>()
+            .and_then(Error::source)
+            .unwrap_or(err)
+    }
+
+    /// Where the error was raised.
+    pub fn location(&self) -> &'static Location<'static> {
+        self.0.frame().location()
+    }
+}
+
+impl fmt::Debug for GitErrorFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.error(), f)
+    }
+}
+
+impl fmt::Display for GitErrorFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.error(), f)
+    }
+}
+
+impl Error for GitErrorFrame {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        // gix doesn't show these either, they only classify the error.
+        self.error()
+            .source()
+            .filter(|err| !err.is::<ClassificationMarker>())
+    }
+}
+
+/// Carries the error of an [`HttpClient`](crate::HttpClient) through gix, which
+/// only lends out the errors it has.
+#[derive(Debug)]
+pub(crate) struct HttpClientError(Arc<io::Error>);
+
+impl HttpClientError {
+    /// This hides the kind of `err`, as gix acts on some instead of returning the
+    /// error: it takes `PermissionDenied` for a 401, reads on after `Interrupted`
+    /// and may take `UnexpectedEof` for a response without a pack.
+    pub(crate) fn wrap(err: io::Error) -> io::Error {
+        io::Error::other(Self(Arc::new(err)))
+    }
+}
+
+impl fmt::Display for HttpClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for HttpClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.0.source()
+    }
 }
 
 // GixError contains Box<dyn ...> without these bounds
@@ -19,3 +115,46 @@ impl panic::UnwindSafe for GitError {}
 impl panic::RefUnwindSafe for GitError {}
 
 pub type GitUrlParseError = GitError;
+
+#[cfg(test)]
+mod tests {
+    use gix::error::{message, tag, Class};
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct Classified;
+
+    impl fmt::Display for Classified {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("b")
+        }
+    }
+
+    impl Error for Classified {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            Some(const { &ClassificationMarker::NOT_FOUND })
+        }
+    }
+
+    #[test]
+    fn folds_the_whole_tree() {
+        let io_err = io::Error::from(io::ErrorKind::NotFound);
+        // As gix does for a lock file, which must not show the error twice.
+        let a = Exn::new(tag(io_err, Class::Retryable))
+            .raise(message("a"))
+            .erased();
+        let b = Exn::new(Classified).erased();
+        let err = GitError::new(Exn::raise_all([a, b], message("root")).into());
+
+        let mut io_errors = 0;
+        let tree = err.fold(|frame, children: Vec<String>| {
+            assert_eq!(frame.location().file(), file!());
+            assert!(frame.source().is_none());
+            io_errors += usize::from(frame.error().is::<io::Error>());
+            format!("{frame}{children:?}").replace('"', "")
+        });
+        assert_eq!(tree, "root[a[entity not found[]], b[]]");
+        assert_eq!(io_errors, 1);
+    }
+}

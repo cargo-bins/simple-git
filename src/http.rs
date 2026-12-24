@@ -32,7 +32,7 @@ use tokio::{
 };
 use tracing::Instrument;
 
-use crate::GitUrl;
+use crate::{error::HttpClientError, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -57,7 +57,9 @@ pub trait HttpClient: Send + Sync {
     /// The future and the body run in one task per request, on the tokio runtime
     /// that the git operation is called on.
     ///
-    /// The error of either is part of the [`GitError`](crate::GitError).
+    /// The error of either is part of the [`GitError`](crate::GitError), and can
+    /// be taken back with
+    /// [`into_http_client_error`](crate::GitError::into_http_client_error).
     fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_>;
 }
 
@@ -328,7 +330,7 @@ impl Exchange {
         }
 
         while let Some(chunk) = poll_fn(|cx| body.as_mut().poll_next(cx)).await {
-            let chunk = chunk.map_err(hide_kind);
+            let chunk = chunk.map_err(HttpClientError::wrap);
             if chunk.as_ref().is_ok_and(Bytes::is_empty) {
                 // Not the end.
                 continue;
@@ -348,7 +350,11 @@ impl Exchange {
         *request.uri_mut() = self.url.parse().map_err(io::Error::other)?;
         *request.headers_mut() = self.headers;
 
-        let (new_url, response) = self.client.send(request).await.map_err(hide_kind)?;
+        let (new_url, response) = self
+            .client
+            .send(request)
+            .await
+            .map_err(HttpClientError::wrap)?;
         let mut base_url = parse_url(&self.base_url)?;
         if new_url != self.url {
             let tail = self
@@ -395,13 +401,6 @@ impl Exchange {
         }
         Ok(response)
     }
-}
-
-/// Hide the kind of an error of the client, as gix acts on some instead of
-/// returning the error: it takes `PermissionDenied` for a 401, reads on after
-/// `Interrupted` and may take `UnexpectedEof` for a response without a pack.
-fn hide_kind(err: io::Error) -> io::Error {
-    io::Error::other(err)
 }
 
 fn parse_url(url: &str) -> io::Result<Url> {

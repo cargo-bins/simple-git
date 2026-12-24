@@ -28,7 +28,7 @@ mod cancellation_token;
 pub use cancellation_token::{GitCancelOnDrop, GitCancellationToken};
 
 mod error;
-pub use error::{GitError, GitUrlParseError};
+pub use error::{GitError, GitErrorFrame, GitUrlParseError};
 
 #[derive(Clone)]
 pub struct GitUrl(Url);
