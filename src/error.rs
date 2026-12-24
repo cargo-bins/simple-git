@@ -5,8 +5,13 @@ use std::{
     sync::Arc,
 };
 
-use gix::{error::ClassificationMarker, Error as GixError, Exn};
+use gix::{
+    error::{ClassificationMarker, Message},
+    Error as GixError, Exn,
+};
 use thiserror::Error as ThisError;
+
+use crate::redact_userinfo;
 
 #[derive(Debug, ThisError)]
 #[error(transparent)]
@@ -74,6 +79,18 @@ impl fmt::Display for GitErrorFrame {
         // It shows the rest of the config, which may have credentials.
         if let Some(err) = err.downcast_ref::<gix::config::parse::Error>() {
             return write!(f, "cannot parse line {}", err.line_number());
+        }
+        // Its `input` may be a value of the config, and its message have a url
+        // of it.
+        if let Some(err) = err.downcast_ref::<Message>() {
+            let message = &*err.message;
+            let redacted = redact_userinfo(message).filter(|_| message.contains("://"));
+            f.write_str(redacted.as_deref().unwrap_or(message))?;
+            return err
+                .values
+                .iter()
+                .filter(|(key, _)| &***key != "input")
+                .try_for_each(|(key, value)| write!(f, ", {key}={value}"));
         }
         fmt::Display::fmt(err, f)
     }
@@ -176,5 +193,23 @@ mod tests {
         err.fold(|frame, _: Vec<()>| messages.push(format!("{frame} {frame:?}")));
         assert_eq!(messages[0], "cannot parse line 2 cannot parse line 2");
         assert!(!messages.concat().contains("pass"), "{messages:?}");
+    }
+
+    #[test]
+    fn fold_hides_the_values_of_the_config() {
+        let fold =
+            |err| GitError::new(err).fold(|frame, _: Vec<String>| format!("{frame} {frame:?}"));
+        let err = message!("The url \"https://user:pa/ss@example.com\" failed to parse")
+            .with_input("Authorization: token");
+        let expected = "The url \"https://<redacted>@example.com\" failed to parse";
+        assert_eq!(
+            fold(err.validation_error()),
+            format!("{expected} {expected}")
+        );
+        let err = message("No commit matches v1@2").with("count", 1);
+        assert_eq!(
+            fold(err.validation_error()),
+            "No commit matches v1@2, count=1 No commit matches v1@2, count=1"
+        );
     }
 }

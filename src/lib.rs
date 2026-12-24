@@ -3,7 +3,6 @@ use std::{
     fmt::{self, Write as _},
     io, mem,
     num::NonZeroU32,
-    ops::Range,
     path::Path,
     str::FromStr,
     sync::{atomic::AtomicBool, Arc},
@@ -194,10 +193,7 @@ impl FromStr for GitUrl {
 /// or password, with the input's userinfo replaced.
 #[cold]
 fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
-    let input = match userinfo_range(s) {
-        Some(userinfo) => format!("{}<redacted>{}", &s[..userinfo.start], &s[userinfo.end..]),
-        None => s.to_owned(),
-    };
+    let input = redact_userinfo(s).unwrap_or_else(|| s.to_owned());
     gix::error::Message::new(format!(
         "The URL has parts the {scheme} protocol does not use"
     ))
@@ -212,10 +208,9 @@ fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
 /// error without the secret.
 #[cold]
 fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
-    let Some(userinfo) = userinfo_range(s) else {
+    let Some(redacted) = redact_userinfo(s) else {
         return err;
     };
-    let redacted = format!("{}<redacted>{}", &s[..userinfo.start], &s[userinfo.end..]);
     match Url::try_from(redacted.as_str()) {
         Err(err) => err,
         // The userinfo itself was invalid.
@@ -225,15 +220,16 @@ fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
     }
 }
 
-/// Everything before the last `@`, after the `scheme://` if there is one.
+/// Replace everything before the last `@`, after the `scheme://` if there is
+/// one.
 ///
 /// gix can split the authority at a raw `/`, `?` or `#` in a password, so this
 /// does not look for the end of the authority. On the error path, redacting
 /// too much is fine.
-fn userinfo_range(url: &str) -> Option<Range<usize>> {
+fn redact_userinfo(url: &str) -> Option<String> {
     let at = url.rfind('@')?;
     let start = url[..at].find("://").map_or(0, |i| i + 3);
-    Some(start..at)
+    Some(format!("{}<redacted>{}", &url[..start], &url[at..]))
 }
 
 /// Which commit of a remote repository to check out, like the
