@@ -255,7 +255,7 @@ impl Drop for PostBody {
 /// Reads the headers or the body of a response, and waits for it at first.
 struct Reader {
     response: Option<oneshot::Receiver<io::Result<Part>>>,
-    /// `None` until there is a response, and after an error.
+    /// `None` until there is a response.
     part: Option<Part>,
 }
 
@@ -277,14 +277,11 @@ impl Read for Reader {
         if let Some(response) = self.response.take() {
             self.part = Some(response.blocking_recv().map_err(|_| cancelled())??);
         }
-        // Put back unless reading it fails: that error is returned as it is, once.
-        let mut part = self
+        let part = self
             .part
-            .take()
-            .ok_or_else(|| io::Error::other("response already failed"))?;
-        let len = part.read(buf)?;
-        self.part = Some(part);
-        Ok(len)
+            .as_mut()
+            .ok_or_else(|| io::Error::other("request already failed"))?;
+        part.read(buf)
     }
 }
 
