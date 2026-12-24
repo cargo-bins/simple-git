@@ -331,10 +331,39 @@ fn resolve_rev(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, gix::
     Err(message!("The remote has no branch, tag or commit matching {rev}").not_found_error())
 }
 
-#[derive(Debug)]
-pub struct Repository(gix::ThreadSafeRepository);
+pub struct Repository {
+    repo: gix::ThreadSafeRepository,
+    http_client: Option<Arc<dyn HttpClient>>,
+}
+
+impl fmt::Debug for Repository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Repository")
+            .field("repo", &self.repo)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Repository {
+    fn new(repo: gix::Repository) -> Self {
+        Self {
+            repo: repo.into(),
+            http_client: None,
+        }
+    }
+
+    /// Send the HTTP(S) requests of [`Repository::fetch_head`] with `client`,
+    /// instead of the client gix makes.
+    ///
+    /// To clone with it, use
+    /// [`Repository::shallow_clone_reference_with_http_client`].
+    pub fn with_http_client(self, client: Arc<dyn HttpClient>) -> Self {
+        Self {
+            http_client: Some(client),
+            ..self
+        }
+    }
+
     fn prepare_fetch(
         url: GitUrl,
         path: &Path,
@@ -360,9 +389,6 @@ impl Repository {
     ///
     /// Progress is logged every 0.5s when called within a tokio runtime, and
     /// only once otherwise.
-    ///
-    /// The HTTP client can't be configured, unlike with
-    /// [`Repository::fetch_head`].
     pub fn shallow_clone_bare(
         url: GitUrl,
         path: &Path,
@@ -370,7 +396,7 @@ impl Repository {
     ) -> Result<Self, GitError> {
         debug!("Shallow cloning {url} to {}", path.display());
 
-        Ok(Self(
+        Ok(Self::new(
             Self::prepare_fetch(url, path, create::Kind::Bare)
                 .map_err(GitError::new)?
                 .fetch_only(
@@ -381,8 +407,7 @@ impl Repository {
                         .unwrap_or(&AtomicBool::new(false)),
                 )
                 .map_err(GitError::new)?
-                .0
-                .into(),
+                .0,
         ))
     }
 
@@ -391,21 +416,12 @@ impl Repository {
     ///
     /// Progress is logged every 0.5s when called within a tokio runtime, and
     /// only once otherwise.
-    ///
-    /// The HTTP client can't be configured, unlike with
-    /// [`Repository::shallow_clone_reference`].
     pub fn shallow_clone(
         url: GitUrl,
         path: &Path,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Self, GitError> {
-        Self::shallow_clone_reference(
-            url,
-            path,
-            GitReference::DefaultBranch,
-            None,
-            cancellation_token,
-        )
+        Self::shallow_clone_reference(url, path, GitReference::DefaultBranch, cancellation_token)
     }
 
     /// Clone `url` to `path` with a worktree checked out at `reference`.
@@ -417,14 +433,34 @@ impl Repository {
     ///
     /// For anything but [`GitReference::DefaultBranch`], `HEAD` is detached.
     ///
-    /// `http_client` is only used if `url` is an HTTP(S) one.
-    ///
     /// WARNING: This is a blocking operation, if you want to use it in
     /// async context then you must wrap the call in [`tokio::task::spawn_blocking`].
     ///
     /// Progress is logged every 0.5s when called within a tokio runtime, and
     /// only once otherwise.
     pub fn shallow_clone_reference(
+        url: GitUrl,
+        path: &Path,
+        reference: GitReference<'_>,
+        cancellation_token: Option<GitCancellationToken>,
+    ) -> Result<Self, GitError> {
+        Self::clone_with_worktree(url, path, reference, None, cancellation_token)
+    }
+
+    /// [`Repository::shallow_clone_reference`], sending the HTTP(S) requests
+    /// with `client`, which the repository keeps, see
+    /// [`Repository::with_http_client`].
+    pub fn shallow_clone_reference_with_http_client(
+        url: GitUrl,
+        path: &Path,
+        reference: GitReference<'_>,
+        client: Arc<dyn HttpClient>,
+        cancellation_token: Option<GitCancellationToken>,
+    ) -> Result<Self, GitError> {
+        Self::clone_with_worktree(url, path, reference, Some(client), cancellation_token)
+    }
+
+    fn clone_with_worktree(
         url: GitUrl,
         path: &Path,
         reference: GitReference<'_>,
@@ -491,10 +527,13 @@ impl Repository {
             url,
             path,
             Fetch::new(reference),
-            http_client,
+            http_client.clone(),
             should_interrupt,
         )
-        .map(|repo| Self(repo.into()))
+        .map(|repo| Self {
+            http_client,
+            ..Self::new(repo)
+        })
         .map_err(GitError::new)
     }
 
@@ -510,7 +549,7 @@ impl Repository {
             path,
             open::Options::default().permissions(Permissions::all()),
         )
-        .map(|repo| Self(repo.into()))
+        .map(Self::new)
         .map_err(GitError::new)
     }
 
@@ -525,15 +564,16 @@ impl Repository {
     pub fn init(path: &Path) -> Result<Self, GitError> {
         debug!("Initializing git repository at {}", path.display());
 
-        gix::init(path)
-            .map(|repo| Self(repo.into()))
-            .map_err(GitError::new)
+        gix::init(path).map(Self::new).map_err(GitError::new)
     }
 
     /// Whether the repository is shallow, i.e. was cloned or fetched with
     /// a limited depth.
     pub fn is_shallow(&self) -> Result<bool, GitError> {
-        self.0.to_thread_local().is_shallow().map_err(GitError::new)
+        self.repo
+            .to_thread_local()
+            .is_shallow()
+            .map_err(GitError::new)
     }
 
     /// Fetch the commit `HEAD` of `url` points to into
@@ -548,8 +588,6 @@ impl Repository {
     /// this is usually much cheaper than cloning again. Objects that are no
     /// longer reachable are not removed.
     ///
-    /// `http_client` is only used if `url` is an HTTP(S) one.
-    ///
     /// Returns `true` if a pack was received, `false` if the local repository
     /// already had everything.
     ///
@@ -562,17 +600,15 @@ impl Repository {
         &self,
         url: GitUrl,
         shallow: bool,
-        http_client: Option<Arc<dyn HttpClient>>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<bool, GitError> {
         fn inner(
             this: &Repository,
             url: Url,
             shallow: bool,
-            http_client: Option<Arc<dyn HttpClient>>,
             should_interrupt: &AtomicBool,
         ) -> Result<bool, gix::Error> {
-            let mut repo = this.0.to_thread_local();
+            let mut repo = this.repo.to_thread_local();
             // Like cargo: no reflog for the ref update, which would need a
             // committer (unset e.g. on CI) and only grow on every fetch.
             {
@@ -589,7 +625,7 @@ impl Repository {
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
                 .with_fetch_tags(remote::fetch::Tags::None);
             let mut connection = remote.connect(remote::Direction::Fetch)?;
-            if let Some(client) = http_client {
+            if let Some(client) = this.http_client.clone() {
                 http::use_client(&mut connection, client)?;
             }
             let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
@@ -633,7 +669,6 @@ impl Repository {
             self,
             url.0,
             shallow,
-            http_client,
             cancellation_token
                 .as_ref()
                 .map(GitCancellationToken::get_atomic)
@@ -651,7 +686,7 @@ impl Repository {
     /// Path to the repository's git directory, e.g. `path/.git` for a
     /// non-bare one or the repository itself for a bare one.
     pub fn git_dir(&self) -> &Path {
-        self.0.git_dir()
+        self.repo.git_dir()
     }
 
     /// Read the file at `path` in the tree of the commit `reference` points
@@ -668,7 +703,7 @@ impl Repository {
             reference: &str,
             path: &Path,
         ) -> Result<Option<Vec<u8>>, gix::Error> {
-            let repo = this.0.to_thread_local();
+            let repo = this.repo.to_thread_local();
             let commit = repo
                 .find_reference(reference)?
                 .into_fully_peeled_id()?
@@ -693,7 +728,7 @@ impl Repository {
         fn inner(this: &Repository, path: &Path) -> Result<Option<Vec<u8>>, gix::Error> {
             Ok(
                 if let Some(entry) = this
-                    .0
+                    .repo
                     .to_thread_local()
                     .head_commit()?
                     .tree()?
@@ -711,7 +746,7 @@ impl Repository {
 
     pub fn get_head_commit_hash(&self) -> Result<impl fmt::Display, GitError> {
         Ok(self
-            .0
+            .repo
             .to_thread_local()
             .head_commit()
             .map_err(GitError::new)?

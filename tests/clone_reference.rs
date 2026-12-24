@@ -75,7 +75,7 @@ fn clone(
 ) -> Result<(String, String, bool), String> {
     let url: GitUrl = upstream.dir.path().to_str().unwrap().parse().unwrap();
     let dest = tempfile::tempdir().unwrap();
-    let repo = Repository::shallow_clone_reference(url, dest.path(), reference, None, None)
+    let repo = Repository::shallow_clone_reference(url, dest.path(), reference, None)
         .map_err(|err| err.to_string())?;
 
     let file = fs::read_to_string(dest.path().join("file")).unwrap();

@@ -1,36 +1,35 @@
 use std::{
     any::Any,
-    io::{self, BufRead, BufReader, Cursor, Read, Write},
-    mem,
+    io::{self, Read, Write},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread,
 };
 
 use gix::{
     bstr::ByteSlice,
-    protocol::transport::{
-        client::{
-            blocking_io::{
-                http::{self as gix_http, GetResponse, Http, PostBodyDataKind, PostResponse},
-                Transport,
-            },
-            AuthenticationRequired, Credentials, TransportWithoutIO,
+    protocol::transport::client::{
+        blocking_io::{
+            http::{self as gix_http, GetResponse, Http, PostBodyDataKind, PostResponse},
+            Transport,
         },
-        Protocol,
+        AuthenticationRequired, Credentials, TransportWithoutIO,
     },
-    remote::Connection,
+    remote::{Connection, Direction},
     url::Scheme,
+    utils::io::pipe,
+    Url,
 };
 use http::{
     header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE},
-    response::Parts,
-    Method, Request, Response, StatusCode, Uri,
+    Method, Request, Response, StatusCode,
 };
+
+use crate::GitUrl;
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
 /// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
-/// the proxy, is up to the client. Version 2 of git's protocol is asked for,
-/// whatever `protocol.version` is.
+/// the proxy, is up to the client.
 pub trait HttpClient: Send + Sync {
     /// Send `request` and wait for the headers of the response, whatever its
     /// status is. Also returns the url that answered, after redirects.
@@ -44,45 +43,48 @@ pub trait HttpClient: Send + Sync {
     /// The headers of `request` are marked sensitive, since any of them may
     /// have credentials, while its url only does if a redirect put them there.
     ///
-    /// This blocks, so it is only called where the function that was given
-    /// the client may block.
+    /// This may block: each call is made on a thread of its own.
     fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)>;
 }
 
 /// The body of a response, read as it arrives.
 pub type HttpBody = Box<dyn Read + Send>;
 
-/// Send the requests of `connection` with `client`, if it is an HTTP(S) one.
+/// Fetch from the remote of `connection` with `client`, if it is an HTTP(S)
+/// one.
 pub(crate) fn use_client(
     connection: &mut Connection<'_, '_, '_, Box<dyn Transport + Send>>,
     client: Arc<dyn HttpClient>,
 ) -> Result<(), gix::Error> {
-    let transport = connection.transport_mut();
-    let mut url = gix::url::parse(transport.to_url().as_bstr())?;
-    if matches!(url.scheme, Scheme::Http | Scheme::Https) {
-        // Sent in a header, so that no url of a request has them, which could
-        // end up in an error or a log.
-        let password = url.set_password(None).unwrap_or_default();
-        let credentials = url
-            .set_user(None)
-            .map(|username| Credentials::UsernamePassword {
-                username,
-                password,
-                oauth_refresh_token: None,
-            });
-
-        let backend = Backend {
-            client,
-            extra_headers: Vec::new(),
-            base_url: Arc::default(),
-        };
-        let mut http = gix_http::Transport::new_http(backend, url, Protocol::V2, false);
-        if let Some(credentials) = credentials {
-            http.set_credentials(credentials)
-                .map_err(gix::Error::from_error)?;
-        }
-        *transport = Box::new(http);
+    let (mut url, version) = connection
+        .remote()
+        .sanitized_url_and_version(Direction::Fetch)?;
+    if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
+        return Ok(());
     }
+
+    // Sent in a header, so that no url of a request has them, which could end
+    // up in an error or a log.
+    let password = url.set_password(None).unwrap_or_default();
+    let credentials = url
+        .set_user(None)
+        .map(|username| Credentials::UsernamePassword {
+            username,
+            password,
+            oauth_refresh_token: None,
+        });
+
+    let backend = Backend {
+        client,
+        extra_headers: Vec::new(),
+        base_url: Arc::default(),
+    };
+    let mut http = gix_http::Transport::new_http(backend, url, version, false);
+    if let Some(credentials) = credentials {
+        http.set_credentials(credentials)
+            .map_err(gix::Error::from_error)?;
+    }
+    *connection.transport_mut() = Box::new(http);
     Ok(())
 }
 
@@ -94,26 +96,18 @@ struct Backend {
     base_url: Arc<Mutex<Option<String>>>,
 }
 
+type PipedResponse = PostResponse<pipe::Reader, pipe::Reader, pipe::Writer>;
+
 impl Backend {
-    /// gix writes the body of the request, then reads the headers of the
-    /// response, then its body, so the request is sent when the headers are
-    /// first read.
+    /// Send the request on a thread, connected with pipes like gix's own
+    /// backends: gix writes the body of the request after this returned.
     fn request(
         &self,
         method: Method,
         url: &str,
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> PostResponse<Lazy, Lazy, PostBody> {
-        let tail = url
-            .strip_prefix(base_url)
-            .expect("`base_url` is a prefix of `url`")
-            .to_owned();
-        let url = match &*lock(&self.base_url) {
-            Some(base_url) => format!("{base_url}{tail}"),
-            None => url.to_owned(),
-        };
-
+    ) -> PipedResponse {
         let mut header_map = HeaderMap::new();
         for line in headers {
             append_header(&mut header_map, line.as_ref());
@@ -122,68 +116,43 @@ impl Backend {
             append_header(&mut header_map, line);
         }
 
-        let post_body = PostBody::default();
-        let request_body = post_body.0.clone();
-        let response_body = Arc::new(Mutex::new(None));
-        let body = response_body.clone();
-        let client = self.client.clone();
-        let redirected = self.base_url.clone();
-        let has_extra_headers = !self.extra_headers.is_empty();
+        let exchange = Exchange {
+            client: self.client.clone(),
+            method,
+            base_url: lock(&self.base_url)
+                .clone()
+                .unwrap_or_else(|| base_url.to_owned()),
+            tail: url
+                .strip_prefix(base_url)
+                .expect("`base_url` is a prefix of `url`")
+                .to_owned(),
+            headers: header_map,
+            has_extra_headers: !self.extra_headers.is_empty(),
+            redirected_base_url: self.base_url.clone(),
+        };
+        let (post_body, request_body) = pipe::unidirectional(0);
+        let (headers_tx, headers) = pipe::unidirectional(0);
+        let (body_tx, body) = pipe::unidirectional(0);
+        thread::spawn(move || exchange.run(request_body, headers_tx, body_tx));
         PostResponse {
             post_body,
-            headers: Lazy::new(move || {
-                let mut request = Request::new(mem::take(&mut *lock(&request_body)));
-                *request.uri_mut() = url.parse().map_err(io::Error::other)?;
-                *request.headers_mut() = header_map;
-                // As in git, only the first request may be redirected.
-                let may_redirect = method == Method::GET;
-                *request.method_mut() = method;
-
-                let (new_url, response) = client.send(request)?;
-                if new_url != url {
-                    let base_url = new_url
-                        .strip_suffix(&*tail)
-                        .filter(|_| {
-                            may_redirect && is_safe_redirect(&url, &new_url, has_extra_headers)
-                        })
-                        .ok_or_else(|| {
-                            // Without its credentials or query, if it has any.
-                            let to = new_url.parse::<Uri>().unwrap_or_default();
-                            io::Error::other(format!(
-                                "refusing to follow the redirect of the repository to {}://{}",
-                                to.scheme_str().unwrap_or("<invalid>"),
-                                to.host().unwrap_or("<invalid>")
-                            ))
-                        })?;
-                    *lock(&redirected) = Some(base_url.to_owned());
-                }
-
-                let (parts, body) = response.into_parts();
-                let lines = header_lines(&url, &parts)?;
-                *lock(&response_body) = Some(body);
-                Ok(Box::new(Cursor::new(lines)))
-            }),
-            body: Lazy::new(move || {
-                Ok(match lock(&body).take() {
-                    Some(body) => Box::new(BufReader::new(body)),
-                    None => Box::new(io::empty()),
-                })
-            }),
+            headers,
+            body,
         }
     }
 }
 
 impl Http for Backend {
-    type Headers = Lazy;
-    type ResponseBody = Lazy;
-    type PostBody = PostBody;
+    type Headers = pipe::Reader;
+    type ResponseBody = pipe::Reader;
+    type PostBody = pipe::Writer;
 
     fn get(
         &mut self,
         url: &str,
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> gix::error::Result<GetResponse<Lazy, Lazy>> {
+    ) -> gix::error::Result<GetResponse<pipe::Reader, pipe::Reader>> {
         Ok(self.request(Method::GET, url, base_url, headers).into())
     }
 
@@ -194,7 +163,7 @@ impl Http for Backend {
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         // What a fetch sends always fits into memory.
         _: PostBodyDataKind,
-    ) -> gix::error::Result<PostResponse<Lazy, Lazy, PostBody>> {
+    ) -> gix::error::Result<PipedResponse> {
         Ok(self.request(Method::POST, url, base_url, headers))
     }
 
@@ -210,110 +179,112 @@ impl Http for Backend {
     }
 }
 
-/// The headers of a response as lines, or the error gix expects for its status.
-fn header_lines(url: &str, parts: &Parts) -> io::Result<Vec<u8>> {
-    if parts.status == StatusCode::UNAUTHORIZED {
-        // gix asks for credentials and tries again.
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            AuthenticationRequired {
-                www_authenticate: parts
-                    .headers
-                    .get_all(WWW_AUTHENTICATE)
-                    .iter()
-                    .map(|value| value.as_bytes().into())
-                    .collect(),
-            },
-        ));
+/// A request to send.
+struct Exchange {
+    client: Arc<dyn HttpClient>,
+    method: Method,
+    base_url: String,
+    /// What is after the base url in the url.
+    tail: String,
+    headers: HeaderMap,
+    has_extra_headers: bool,
+    /// [`Backend::base_url`]
+    redirected_base_url: Arc<Mutex<Option<String>>>,
+}
+
+impl Exchange {
+    /// An error to write means that gix doesn't want the rest.
+    fn run(
+        self,
+        mut request_body: pipe::Reader,
+        mut headers_tx: pipe::Writer,
+        mut body_tx: pipe::Writer,
+    ) {
+        let mut response = match self.send(&mut request_body) {
+            Ok(response) => response,
+            Err(err) => return drop(headers_tx.channel.send(Err(err))),
+        };
+        for (name, value) in response.headers() {
+            let line = [name.as_str().as_bytes(), b":", value.as_bytes(), b"\n"].concat();
+            if headers_tx.write_all(&line).is_err() {
+                return;
+            }
+        }
+        drop(headers_tx);
+        if let Err(err) = io::copy(response.body_mut(), &mut body_tx) {
+            let _ = body_tx.channel.send(Err(err));
+        }
     }
-    if !parts.status.is_success() {
-        // A redirect may have put credentials in it.
-        let url = url.parse::<Uri>().unwrap_or_default();
-        let host = url.authority().map_or("", |authority| {
-            authority.as_str().rsplit('@').next().unwrap_or_default()
-        });
-        return Err(io::Error::other(format!(
-            "Received HTTP status {} for {}://{host}{}",
-            parts.status,
-            url.scheme_str().unwrap_or_default(),
-            url.path()
-        )));
+
+    /// Any status but a success is an error, as gix expects.
+    fn send(self, request_body: &mut pipe::Reader) -> io::Result<Response<HttpBody>> {
+        let url = format!("{}{}", self.base_url, self.tail);
+        let mut request = Request::new(Vec::new());
+        request_body.read_to_end(request.body_mut())?;
+        // As in git, only the first request may be redirected.
+        let may_redirect = self.method == Method::GET;
+        *request.method_mut() = self.method;
+        *request.uri_mut() = url.parse().map_err(io::Error::other)?;
+        *request.headers_mut() = self.headers;
+
+        let (new_url, response) = self.client.send(request)?;
+        let mut base_url = parse_url(&self.base_url)?;
+        if new_url != url {
+            // A redirect may have put a secret in the query.
+            let new_base_url = new_url.strip_suffix(&*self.tail);
+            let to = parse_url(new_base_url.unwrap_or(&new_url))?;
+            if new_base_url.is_none()
+                || !may_redirect
+                || !is_safe_redirect(&base_url, &to, self.has_extra_headers)
+            {
+                return Err(io::Error::other(format!(
+                    "refusing to follow the redirect of the repository to {}://{}",
+                    to.scheme,
+                    to.host().unwrap_or_default()
+                )));
+            }
+            *lock(&self.redirected_base_url) = new_base_url.map(ToOwned::to_owned);
+            base_url = to;
+        }
+
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            // gix asks for credentials and tries again.
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                AuthenticationRequired {
+                    www_authenticate: response
+                        .headers()
+                        .get_all(WWW_AUTHENTICATE)
+                        .iter()
+                        .map(|value| value.as_bytes().into())
+                        .collect(),
+                },
+            ));
+        }
+        if !status.is_success() {
+            return Err(io::Error::other(format!(
+                "Received HTTP status {status} for {}",
+                GitUrl(base_url)
+            )));
+        }
+        Ok(response)
     }
-    let mut lines = Vec::new();
-    for (name, value) in &parts.headers {
-        lines.extend_from_slice(name.as_str().as_bytes());
-        lines.push(b':');
-        lines.extend_from_slice(value.as_bytes());
-        lines.push(b'\n');
-    }
-    Ok(lines)
+}
+
+fn parse_url(url: &str) -> io::Result<Url> {
+    // The error has the url.
+    gix::url::parse(url.as_bytes().as_bstr()).map_err(|_| io::Error::other("invalid url"))
 }
 
 /// Not from HTTPS to HTTP. `http.extraHeader` is for one origin only, while gix
 /// drops the credentials itself for another one.
-fn is_safe_redirect(from: &str, to: &str, has_extra_headers: bool) -> bool {
-    let (Ok(from), Ok(to)) = (
-        gix::url::parse(from.as_bytes().as_bstr()),
-        gix::url::parse(to.as_bytes().as_bstr()),
-    ) else {
-        return false;
-    };
+fn is_safe_redirect(from: &Url, to: &Url, has_extra_headers: bool) -> bool {
     let same_origin = from.scheme == to.scheme
         && from.host() == to.host()
         && from.port_or_default() == to.port_or_default();
     same_origin
         || (!has_extra_headers && (to.scheme == Scheme::Https || from.scheme == Scheme::Http))
-}
-
-#[derive(Default)]
-struct PostBody(Arc<Mutex<Vec<u8>>>);
-
-impl Write for PostBody {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        lock(&self.0).write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-type Reader = Box<dyn BufRead + Send>;
-
-/// A reader that is opened when it is first read, and empty if that fails.
-struct Lazy {
-    open: Option<Box<dyn FnOnce() -> io::Result<Reader> + Send>>,
-    reader: Reader,
-}
-
-impl Lazy {
-    fn new(open: impl FnOnce() -> io::Result<Reader> + Send + 'static) -> Self {
-        Self {
-            open: Some(Box::new(open)),
-            reader: Box::new(io::empty()),
-        }
-    }
-}
-
-impl BufRead for Lazy {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if let Some(open) = self.open.take() {
-            self.reader = open()?;
-        }
-        self.reader.fill_buf()
-    }
-
-    fn consume(&mut self, amt: usize) {
-        self.reader.consume(amt);
-    }
-}
-
-impl Read for Lazy {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.fill_buf()?.read(buf)?;
-        self.consume(read);
-        Ok(read)
-    }
 }
 
 /// Like gix, skip a line of `http.extraHeader` that isn't a header.

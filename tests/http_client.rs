@@ -111,11 +111,11 @@ fn clones_with_the_client() {
     for reference in [GitReference::DefaultBranch, GitReference::Tag("v1")] {
         let (_upstream, server) = server(None);
         let dest = tempfile::tempdir().unwrap();
-        Repository::shallow_clone_reference(
+        Repository::shallow_clone_reference_with_http_client(
             url(),
             dest.path(),
             reference,
-            Some(server.clone()),
+            server.clone(),
             None,
         )
         .unwrap();
@@ -133,13 +133,11 @@ fn clones_with_the_client() {
 fn fetches_with_the_client() {
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
     for received_pack in [true, false] {
-        assert_eq!(
-            repo.fetch_head(url(), true, Some(server.clone()), None)
-                .unwrap(),
-            received_pack
-        );
+        assert_eq!(repo.fetch_head(url(), true, None).unwrap(), received_pack);
     }
 }
 
@@ -151,7 +149,8 @@ fn keeps_extra_headers_of_the_git_config() {
     git(dir.path(), &["config", "http.extraHeader", "X-Test: 1"]);
     Repository::open(dir.path())
         .unwrap()
-        .fetch_head(url(), true, Some(server.clone()), None)
+        .with_http_client(server.clone())
+        .fetch_head(url(), true, None)
         .unwrap();
     for (_, headers) in &*server.requests.lock().unwrap() {
         assert_eq!(headers["x-test"], "1");
@@ -162,10 +161,11 @@ fn keeps_extra_headers_of_the_git_config() {
 fn sends_the_password_of_the_url() {
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
-    repo.fetch_head(url, true, Some(server.clone()), None)
-        .unwrap();
+    repo.fetch_head(url, true, None).unwrap();
     for (url, headers) in &*server.requests.lock().unwrap() {
         assert!(url.starts_with(URL), "{url}");
         assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
@@ -177,10 +177,11 @@ fn sends_the_password_of_the_url() {
 fn follows_a_redirect_of_the_repository() {
     let (_upstream, server) = server(Some("https://moved.invalid/new"));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
-    repo.fetch_head(url, true, Some(server.clone()), None)
-        .unwrap();
+    repo.fetch_head(url, true, None).unwrap();
     let requests = server.requests.lock().unwrap();
     assert!(requests.len() > 1);
     for (url, headers) in &requests[1..] {
@@ -194,10 +195,10 @@ fn follows_a_redirect_of_the_repository() {
 fn refuses_a_redirect_to_http() {
     let (_upstream, server) = server(Some("http://user:pass@git.invalid/repo"));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
-    let err = repo
-        .fetch_head(url(), true, Some(server.clone()), None)
-        .unwrap_err();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
+    let err = repo.fetch_head(url(), true, None).unwrap_err();
     let err = format!("{err:?}");
     assert!(err.ends_with("to http://git.invalid)"), "{err}");
     assert_eq!(server.requests.lock().unwrap().len(), 1);
@@ -208,10 +209,11 @@ fn refuses_a_redirect_to_http() {
 fn keeps_the_password_for_the_same_host() {
     let (_upstream, server) = server(Some(URL));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
     let url = "https://user:pass@git.invalid:443/repo".parse().unwrap();
-    repo.fetch_head(url, true, Some(server.clone()), None)
-        .unwrap();
+    repo.fetch_head(url, true, None).unwrap();
     let requests = server.requests.lock().unwrap();
     assert!(requests.len() > 1);
     for (_, headers) in &*requests {
@@ -225,10 +227,11 @@ fn refuses_a_redirect_of_a_later_request() {
     let (_upstream, mut server) = server(Some("https://moved.invalid/new"));
     Arc::get_mut(&mut server).unwrap().redirect_post = true;
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
-    repo.fetch_head(url, true, Some(server.clone()), None)
-        .unwrap_err();
+    repo.fetch_head(url, true, None).unwrap_err();
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
@@ -246,12 +249,10 @@ fn does_not_send_extra_headers_to_another_host() {
             dir.path(),
             &["config", "http.extraHeader", "Authorization: Bearer token"],
         );
-        let result = Repository::open(dir.path()).unwrap().fetch_head(
-            url(),
-            true,
-            Some(server.clone()),
-            None,
-        );
+        let result = Repository::open(dir.path())
+            .unwrap()
+            .with_http_client(server.clone())
+            .fetch_head(url(), true, None);
         assert_eq!(result.is_ok(), requests == 3);
         assert_eq!(server.requests.lock().unwrap().len(), requests);
     }
@@ -262,13 +263,13 @@ fn names_the_url_of_a_failed_request() {
     let (_upstream, mut server) = server(None);
     Arc::get_mut(&mut server).unwrap().status = StatusCode::NOT_FOUND;
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path()).unwrap();
-    let err = repo
-        .fetch_head(url(), true, Some(server), None)
-        .unwrap_err();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
+    let err = repo.fetch_head(url(), true, None).unwrap_err();
     let err = format!("{err:?}");
     assert!(
-        err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo/info/refs)"),
+        err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo)"),
         "{err}"
     );
 }
