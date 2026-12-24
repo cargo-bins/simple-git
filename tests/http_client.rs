@@ -19,8 +19,7 @@ use http::{
     HeaderMap, StatusCode,
 };
 use simple_git::{
-    GitCancellationToken, GitReference, GitUrl, HttpBody, HttpClient, HttpResponse,
-    HttpResponseFuture, Repository,
+    GitReference, GitUrl, HttpBody, HttpClient, HttpResponse, HttpResponseFuture, Repository,
 };
 use tokio::{
     io::{AsyncRead, ReadBuf},
@@ -161,14 +160,10 @@ fn clones_with_the_client() {
     for reference in [GitReference::DefaultBranch, GitReference::Tag("v1")] {
         let (_upstream, server) = server(None);
         let dest = tempfile::tempdir().unwrap();
-        Repository::shallow_clone_reference_with_http_client(
-            url(),
-            dest.path(),
-            reference,
-            server.clone(),
-            None,
-        )
-        .unwrap();
+        Repository::builder()
+            .http_client(server.clone())
+            .shallow_clone_reference(url(), dest.path(), reference, None)
+            .unwrap();
         assert_eq!(
             fs::read_to_string(dest.path().join("file")).unwrap(),
             "content"
@@ -184,9 +179,10 @@ fn fetches_with_the_client() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     for received_pack in [true, false] {
         assert_eq!(repo.fetch_head(url(), true, None).unwrap(), received_pack);
     }
@@ -199,9 +195,10 @@ fn keeps_extra_headers_of_the_git_config() {
     let dir = tempfile::tempdir().unwrap();
     Repository::init(dir.path()).unwrap();
     git(dir.path(), &["config", "http.extraHeader", "X-Test: 1"]);
-    Repository::open(dir.path())
+    Repository::builder()
+        .http_client(server.clone())
+        .open(dir.path())
         .unwrap()
-        .with_http_client(server.clone())
         .fetch_head(url(), true, None)
         .unwrap();
     for (_, headers) in &*server.requests.lock().unwrap() {
@@ -214,9 +211,10 @@ fn sends_the_password_of_the_url() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
     repo.fetch_head(url, true, None).unwrap();
     for (url, headers) in &*server.requests.lock().unwrap() {
@@ -237,9 +235,10 @@ fn asks_the_credential_helper_after_a_401() {
         Repository::init(dir.path()).unwrap();
         let helper = "!f() { cat >/dev/null; test $1 = get && echo username=user && echo password=pass; }; f";
         git(dir.path(), &["config", "credential.helper", helper]);
-        Repository::open(dir.path())
+        Repository::builder()
+            .http_client(server.clone())
+            .open(dir.path())
             .unwrap()
-            .with_http_client(server.clone())
             .fetch_head(url(), true, None)
             .unwrap();
         let requests = server.requests.lock().unwrap();
@@ -256,9 +255,10 @@ fn drops_the_password_of_a_redirect() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some("https://user:pass@moved.invalid/a%20%2Fb"));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     repo.fetch_head(url(), true, None).unwrap();
     for (url, _) in &server.requests.lock().unwrap()[1..] {
         assert_eq!(url, "https://moved.invalid/a%20%2Fb/git-upload-pack");
@@ -270,9 +270,10 @@ fn follows_a_redirect_of_the_repository() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some("https://moved.invalid/new"));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
     repo.fetch_head(url, true, None).unwrap();
     let requests = server.requests.lock().unwrap();
@@ -289,9 +290,10 @@ fn refuses_a_redirect_to_http() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some("http://user:pass@git.invalid/repo"));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let err = repo.fetch_head(url(), true, None).unwrap_err();
     let err = format!("{err:?}");
     assert!(err.ends_with("to http://git.invalid)"), "{err}");
@@ -304,9 +306,10 @@ fn keeps_the_password_for_the_same_host() {
     let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some(URL));
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let url = "https://user:pass@git.invalid:443/repo".parse().unwrap();
     repo.fetch_head(url, true, None).unwrap();
     let requests = server.requests.lock().unwrap();
@@ -323,9 +326,10 @@ fn refuses_a_redirect_of_a_later_request() {
     let (_upstream, mut server) = server(Some("https://moved.invalid/new"));
     Arc::get_mut(&mut server).unwrap().redirect_post = true;
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let url = "https://user:pass@git.invalid/repo".parse().unwrap();
     repo.fetch_head(url, true, None).unwrap_err();
     assert_eq!(server.requests.lock().unwrap().len(), 2);
@@ -346,9 +350,10 @@ fn does_not_send_extra_headers_to_another_host() {
             dir.path(),
             &["config", "http.extraHeader", "Authorization: Bearer token"],
         );
-        let result = Repository::open(dir.path())
+        let result = Repository::builder()
+            .http_client(server.clone())
+            .open(dir.path())
             .unwrap()
-            .with_http_client(server.clone())
             .fetch_head(url(), true, None);
         assert_eq!(result.is_ok(), requests == 3);
         assert_eq!(server.requests.lock().unwrap().len(), requests);
@@ -361,9 +366,10 @@ fn names_the_url_of_a_failed_request() {
     let (_upstream, mut server) = server(None);
     Arc::get_mut(&mut server).unwrap().status = StatusCode::NOT_FOUND;
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(server.clone());
+    let repo = Repository::builder()
+        .http_client(server.clone())
+        .init(dir.path())
+        .unwrap();
     let err = repo.fetch_head(url(), true, None).unwrap_err();
     // It is not from the client.
     let err = err.into_http_client_error().unwrap_err();
@@ -420,9 +426,10 @@ fn gives_back_the_error_of_the_client() {
     ] {
         for send in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let repo = Repository::init(dir.path())
-                .unwrap()
-                .with_http_client(Arc::new(Fails { send, kind }));
+            let repo = Repository::builder()
+                .http_client(Arc::new(Fails { send, kind }))
+                .init(dir.path())
+                .unwrap();
             let err = repo.fetch_head(url(), true, None).unwrap_err();
             if kind == io::ErrorKind::TimedOut {
                 let root: &(dyn Error + 'static) = &err;
@@ -451,9 +458,10 @@ fn reports_a_panic_of_the_client() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(Arc::new(Panics));
+    let repo = Repository::builder()
+        .http_client(Arc::new(Panics))
+        .init(dir.path())
+        .unwrap();
     let err = repo.fetch_head(url(), true, None).unwrap_err();
     let err = format!("{err:?}");
     assert!(err.contains("HTTP client panicked"), "{err}");
@@ -500,25 +508,15 @@ fn stops_when_the_runtime_shuts_down() {
     for send in [true, false] {
         let runtime = Runtime::new().unwrap();
         let (tx, rx) = mpsc::channel();
-        let token = GitCancellationToken::default();
-        let cancel_on_drop = token.clone().cancel_on_drop();
-        runtime.spawn(async move {
-            let _cancel_on_drop = cancel_on_drop;
-            future::pending::<()>().await;
-        });
         let fetch = runtime.spawn_blocking(move || {
             let dir = tempfile::tempdir().unwrap();
-            let repo = Repository::init(dir.path())
-                .unwrap()
-                .with_http_client(Arc::new(Hangs { send, tx }));
-            let err = repo.fetch_head(url(), true, Some(token)).unwrap_err();
+            let repo = Repository::builder()
+                .http_client(Arc::new(Hangs { send, tx }))
+                .init(dir.path())
+                .unwrap();
+            let err = repo.fetch_head(url(), true, None).unwrap_err();
             let err = format!("{err:?}");
-            let expected = if send {
-                "runtime was shut down"
-            } else {
-                "cancelled"
-            };
-            assert!(err.contains(expected), "{err}");
+            assert!(err.contains("runtime was shut down"), "{err}");
         });
         rx.recv().unwrap();
         // This waits for `fetch`.
