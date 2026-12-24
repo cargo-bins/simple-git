@@ -292,12 +292,11 @@ impl AsyncRead for Body {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if Pin::new(&mut this.task).poll(cx).is_ready() {
-            return Poll::Ready(Err(cancelled()));
-        }
         let Some(_guard) = this.cancellation_token.start_poll() else {
             return Poll::Ready(Err(cancelled()));
         };
+        // Only to be woken: it is pending until the token is cancelled.
+        let _ = Pin::new(&mut this.task).poll(cx);
         this.inner
             .as_mut()
             .poll_read(cx, buf)
@@ -332,12 +331,13 @@ impl Request {
                 let headers = Cursor::new(header_lines(&response.headers));
                 let _ = self.headers_tx.send(Ok(Box::new(headers)));
 
+                // Dropped after the guard, to wake the thread once it is cancelled.
+                let (mut tx, task) = oneshot::channel();
                 // A runtime drops its tasks, and so cancels this, before it stops
                 // its timers. They panic when polled after that, e.g. the one for
                 // the read timeout of reqwest.
                 let cancellation_token = GitCancellationToken::default();
                 let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
-                let (mut tx, task) = oneshot::channel();
                 let body = SyncIoBridge::new(Body {
                     inner: response.body,
                     cancellation_token,
