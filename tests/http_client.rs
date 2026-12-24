@@ -267,6 +267,8 @@ fn names_the_url_of_a_failed_request() {
         .unwrap()
         .with_http_client(server.clone());
     let err = repo.fetch_head(url(), true, None).unwrap_err();
+    // It is not from the client.
+    let err = err.into_http_client_error().unwrap_err();
     let err = format!("{err:?}");
     assert!(
         err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo)"),
@@ -307,7 +309,7 @@ impl io::Read for Fails {
 }
 
 #[test]
-fn keeps_the_error_of_the_client() {
+fn gives_back_the_error_of_the_client() {
     for kind in [
         io::ErrorKind::TimedOut,
         // gix acts on these.
@@ -325,8 +327,11 @@ fn keeps_the_error_of_the_client() {
                 .unwrap()
                 .with_http_client(Arc::new(Fails { send, kind }));
             let err = repo.fetch_head(url(), true, None).unwrap_err();
-            let err = format!("{err:?}");
-            assert!(err.contains("expected by this test"), "{kind}: {err}");
+            let msg = format!("{err:?}");
+            assert!(msg.contains("expected by this test"), "{kind}: {msg}");
+            let err = err.into_http_client_error().unwrap();
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), "expected by this test");
         }
     }
 }

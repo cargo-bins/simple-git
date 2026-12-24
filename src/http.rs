@@ -26,7 +26,7 @@ use http::{
     Method, Request, Response, StatusCode,
 };
 
-use crate::GitUrl;
+use crate::{error::HttpClientError, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -48,9 +48,9 @@ pub trait HttpClient: Send + Sync {
     /// This may block: each call is made on a thread of its own, which also
     /// reads the body.
     ///
-    /// The error of either is reported as part of the
-    /// [`GitError`](crate::GitError), but whether a source can be downcast to
-    /// it depends on the features of gix.
+    /// The error of either is part of the [`GitError`](crate::GitError), and can
+    /// be taken back with
+    /// [`into_http_client_error`](crate::GitError::into_http_client_error).
     fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)>;
 }
 
@@ -286,7 +286,7 @@ impl Exchange {
 /// `Interrupted` and may take `UnexpectedEof` for a response without a pack.
 fn call_client<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(result) => result.map_err(io::Error::other),
+        Ok(result) => result.map_err(|err| io::Error::other(HttpClientError::new(err))),
         Err(_) => Err(io::Error::other("the HTTP client panicked")),
     }
 }
