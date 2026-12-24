@@ -162,7 +162,7 @@ fn clones_with_the_client() {
         let dest = tempfile::tempdir().unwrap();
         Repository::builder()
             .http_client(server.clone())
-            .shallow_clone_reference(url(), dest.path(), reference, None)
+            .shallow_clone_reference(url(), dest.path(), reference)
             .unwrap();
         assert_eq!(
             fs::read_to_string(dest.path().join("file")).unwrap(),
