@@ -434,11 +434,9 @@ fn hide_kind_from_gix(err: io::Error) -> io::Error {
         | io::ErrorKind::UnexpectedEof => {}
         _ => return err,
     }
-    if err.get_ref().is_none() {
-        // An OS error, or only a kind.
-        return io::Error::other(err);
-    }
-    io::Error::other(err.into_inner().unwrap())
+    // For an OS error, or only a kind, which have no error inside.
+    let message = err.to_string();
+    io::Error::other(err.into_inner().unwrap_or_else(|| message.into()))
 }
 
 fn parse_url(url: &str) -> io::Result<Url> {
