@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4](https://github.com/cargo-bins/simple-git/compare/v0.3.3...v0.3.4) - 2026-12-24
+
+### Added
+
+- Give the errors of a `GitError` to the caller ([#194](https://github.com/cargo-bins/simple-git/pull/194))
+- Let callers pass in the HTTP client ([#192](https://github.com/cargo-bins/simple-git/pull/192))
+
+### Other
+
+- Raise the MSRV to 1.100 and use the never type ([#195](https://github.com/cargo-bins/simple-git/pull/195))
+
 ## [0.3.3](https://github.com/cargo-bins/simple-git/compare/v0.3.2...v0.3.3) - 2026-12-14
 
 ### Added
