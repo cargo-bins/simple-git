@@ -87,43 +87,51 @@ pub struct HttpResponse {
 /// The body of a response.
 pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
 
-/// Fetch from the remote of `connection` with `client`, if it is an HTTP(S)
-/// one.
-pub(crate) fn use_client(
-    connection: &mut Connection<'_, '_, '_, Box<dyn Transport + Send>>,
-    client: Arc<dyn HttpClient>,
-) -> Result<(), gix::Error> {
-    let (mut url, version) = connection
-        .remote()
-        .sanitized_url_and_version(Direction::Fetch)?;
-    if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
-        return Ok(());
-    }
+pub(crate) trait ConnectionExt: Sized {
+    /// Fetch with `client`, if the remote is an HTTP(S) one.
+    fn set_http_client(&mut self, client: Arc<dyn HttpClient>) -> Result<(), gix::Error>;
 
-    // Sent in a header, so that no url of a request has them, which could end
-    // up in an error or a log.
-    let password = url.set_password(None).unwrap_or_default();
-    let credentials = url
-        .set_user(None)
-        .map(|username| Credentials::UsernamePassword {
-            username,
-            password,
-            oauth_refresh_token: None,
-        });
-
-    let backend = Backend {
-        client,
-        runtime: Handle::try_current().map_err(gix::Error::from_error)?,
-        extra_headers: Vec::new(),
-        redirected_base_url: None,
-    };
-    let mut http = gix_http::Transport::new_http(backend, url, version, false);
-    if let Some(credentials) = credentials {
-        http.set_credentials(credentials)
-            .map_err(gix::Error::from_error)?;
+    /// [`Self::set_http_client`], if there is one.
+    fn with_http_client(mut self, client: Option<Arc<dyn HttpClient>>) -> Result<Self, gix::Error> {
+        if let Some(client) = client {
+            self.set_http_client(client)?;
+        }
+        Ok(self)
     }
-    *connection.transport_mut() = Box::new(http);
-    Ok(())
+}
+
+impl ConnectionExt for Connection<'_, '_, '_, Box<dyn Transport + Send>> {
+    fn set_http_client(&mut self, client: Arc<dyn HttpClient>) -> Result<(), gix::Error> {
+        let (mut url, version) = self.remote().sanitized_url_and_version(Direction::Fetch)?;
+        if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
+            return Ok(());
+        }
+
+        // Sent in a header, so that no url of a request has them, which could end
+        // up in an error or a log.
+        let password = url.set_password(None).unwrap_or_default();
+        let credentials = url
+            .set_user(None)
+            .map(|username| Credentials::UsernamePassword {
+                username,
+                password,
+                oauth_refresh_token: None,
+            });
+
+        let backend = Backend {
+            client,
+            runtime: Handle::try_current().map_err(gix::Error::from_error)?,
+            extra_headers: Vec::new(),
+            redirected_base_url: None,
+        };
+        let mut http = gix_http::Transport::new_http(backend, url, version, false);
+        if let Some(credentials) = credentials {
+            http.set_credentials(credentials)
+                .map_err(gix::Error::from_error)?;
+        }
+        *self.transport_mut() = Box::new(http);
+        Ok(())
+    }
 }
 
 struct Backend {

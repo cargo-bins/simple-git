@@ -18,6 +18,7 @@ use gix::{
 use tracing::debug;
 
 mod http;
+use http::ConnectionExt;
 pub use http::{HttpBody, HttpClient, HttpResponse, HttpResponseFuture};
 
 mod progress_tracing;
@@ -529,7 +530,7 @@ impl Repository {
             let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
             if let Some(client) = http_client {
                 prepare = prepare.configure_connection(move |connection| {
-                    http::use_client(connection, client.clone())
+                    connection.set_http_client(client.clone())
                 });
             }
             match &fetch {
@@ -667,15 +668,13 @@ impl Repository {
 
             // An anonymous remote, as cargo's index clones have no `origin`
             // configured, and cargo fetches from the URL the same way.
-            let remote = repo
+            let prepare = repo
                 .remote_at(url)?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
-                .with_fetch_tags(remote::fetch::Tags::None);
-            let mut connection = remote.connect(remote::Direction::Fetch)?;
-            if let Some(client) = this.http_client.clone() {
-                http::use_client(&mut connection, client)?;
-            }
-            let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
+                .with_fetch_tags(remote::fetch::Tags::None)
+                .connect(remote::Direction::Fetch)?
+                .with_http_client(this.http_client.clone())?
+                .prepare_fetch(&mut progress, Default::default())?;
 
             // A shallow fetch always negotiates and receives a pack, even
             // if the remote `HEAD` has not moved, so check that first.
