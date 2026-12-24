@@ -4,7 +4,7 @@ use std::{
     io::{self, BufReader, Cursor, Read, Write},
     mem,
     pin::Pin,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -61,7 +61,7 @@ pub trait HttpClient: Send + Sync {
     /// The body is polled by the thread of the operation, until its
     /// [`GitCancellationToken`] is cancelled. A timer in the body, e.g. the read
     /// timeout of reqwest, panics when polled after the runtime has shut down. To
-    /// make that unlikely, hold
+    /// prevent that, hold
     /// [`cancel_on_drop`](GitCancellationToken::cancel_on_drop) in the task that
     /// waits for the operation: a runtime drops its tasks before it stops its
     /// timers. The body has to end or fail when the runtime shuts down.
@@ -298,10 +298,11 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.cancellation_token.get_atomic().load(Relaxed) {
+        let this = &mut *self;
+        let Some(_guard) = this.cancellation_token.start_poll() else {
             return Poll::Ready(Err(io::Error::other("cancelled")));
-        }
-        self.inner
+        };
+        this.inner
             .as_mut()
             .poll_read(cx, buf)
             .map_err(hide_kind_from_gix)

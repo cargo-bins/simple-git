@@ -1,13 +1,16 @@
 use std::{
+    error::Error,
     fs,
     future::{self, Future},
     io,
     io::{Cursor, Write},
+    iter,
     path::{Path, PathBuf},
     pin::Pin,
     process::{Command, Stdio},
     sync::{mpsc, Arc, LazyLock, Mutex},
     task::{Context, Poll},
+    thread,
     time::Duration,
 };
 
@@ -419,6 +422,13 @@ fn reports_an_error_of_the_client() {
                 .unwrap()
                 .with_http_client(Arc::new(Fails { send, kind }));
             let err = repo.fetch_head(url(), true, None).unwrap_err();
+            if kind == io::ErrorKind::TimedOut {
+                let root: &(dyn Error + 'static) = &err;
+                let mut errs = iter::successors(Some(root), |err| (*err).source());
+                assert!(errs.any(|err| err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == kind)));
+            }
             let err = format!("{err:?}");
             assert!(err.contains("expected by this test"), "{kind}: {err}");
         }
@@ -475,9 +485,10 @@ fn stops_when_the_runtime_shuts_down() {
             cx: &mut Context<'_>,
             _: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let poll = self.timer.as_mut().poll(cx).map(Ok);
             self.tx.send(()).unwrap();
-            poll
+            // The runtime starts to shut down now, but has to wait for the timer.
+            thread::sleep(Duration::from_millis(100));
+            self.timer.as_mut().poll(cx).map(Ok)
         }
     }
 
