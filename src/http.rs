@@ -4,7 +4,8 @@ use std::{
     io::{self, BufReader, Cursor, Read, Write},
     mem,
     pin::Pin,
-    sync::Arc,
+    sync::{atomic::Ordering::Relaxed, Arc},
+    task::{Context, Poll},
 };
 
 use gix::{
@@ -24,11 +25,15 @@ use http::{
     header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE},
     StatusCode,
 };
-use tokio::{io::AsyncRead, runtime::Handle, sync::oneshot};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    runtime::Handle,
+    sync::oneshot,
+};
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::GitUrl;
+use crate::{GitCancellationToken, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -42,18 +47,22 @@ pub trait HttpClient: Send + Sync {
     /// credentials. Any other failure can also be an error.
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
-    /// sending `headers` to another host, at least not
-    /// `Authorization`. A redirect of a POST, to HTTP, or to another host if
-    /// there is a `http.extraHeader`, is refused afterwards, so no other
-    /// request goes there, but this one already did.
+    /// sending `headers` to another host, at least not `Authorization`. A
+    /// redirect of a POST, to HTTP, or to another host if there is a
+    /// `http.extraHeader`, is refused afterwards, so no other request goes
+    /// there, but this one already did.
     ///
     /// `headers` are marked sensitive, since any of them may have credentials,
     /// while `url` only does if a redirect put them in the query.
     ///
     /// The future runs in a task on the tokio runtime that the git operation is
-    /// called on. The body is read by the thread of the operation, so tokio's
-    /// timers in it, e.g. the read timeout of reqwest, panic once the runtime
-    /// has shut down.
+    /// called on.
+    ///
+    /// The body is polled by the thread of the operation. A timer in it, e.g. the
+    /// read timeout of reqwest, panics if the runtime shuts down meanwhile, unless
+    /// the [`GitCancellationToken`] of the operation is cancelled before, e.g. by
+    /// [`cancel_on_drop`](GitCancellationToken::cancel_on_drop) in the task that
+    /// waits for the operation. The body has to end or fail then.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError).
     fn send(
@@ -85,6 +94,7 @@ pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
 pub(crate) fn use_client(
     connection: &mut Connection<'_, '_, '_, Box<dyn Transport + Send>>,
     client: Arc<dyn HttpClient>,
+    cancellation_token: GitCancellationToken,
 ) -> Result<(), gix::Error> {
     let (mut url, version) = connection
         .remote()
@@ -107,6 +117,7 @@ pub(crate) fn use_client(
     let backend = Backend {
         client,
         runtime: Handle::try_current().map_err(gix::Error::from_error)?,
+        cancellation_token,
         extra_headers: Vec::new(),
         redirected_base_url: None,
     };
@@ -122,6 +133,7 @@ pub(crate) fn use_client(
 struct Backend {
     client: Arc<dyn HttpClient>,
     runtime: Handle,
+    cancellation_token: GitCancellationToken,
     /// `http.extraHeader`
     extra_headers: Vec<String>,
     /// Where a redirect moved the repository to.
@@ -153,6 +165,7 @@ impl Backend {
         let request = Request {
             client: self.client.clone(),
             runtime: self.runtime.clone(),
+            cancellation_token: self.cancellation_token.clone(),
             url: url.to_owned(),
             base_url: base_url.to_owned(),
             headers,
@@ -240,6 +253,7 @@ impl Drop for PostBody {
 /// Reads the headers or the body of a response, and waits for it at first.
 struct Reader {
     response: Option<oneshot::Receiver<io::Result<Part>>>,
+    /// `None` until there is a response, and after an error.
     part: Option<Part>,
 }
 
@@ -261,8 +275,30 @@ impl Read for Reader {
         if let Some(response) = self.response.take() {
             self.part = Some(response.blocking_recv().map_err(|_| cancelled())??);
         }
-        let part = self.part.as_mut().ok_or_else(cancelled)?;
-        part.read(buf).map_err(hide_kind)
+        let mut part = self.part.take().ok_or_else(cancelled)?;
+        let len = part.read(buf)?;
+        self.part = Some(part);
+        Ok(len)
+    }
+}
+
+/// The body of a response, until the operation is cancelled: polling a timer
+/// panics once the runtime has shut down.
+struct Body {
+    inner: HttpBody,
+    cancellation_token: GitCancellationToken,
+}
+
+impl AsyncRead for Body {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.cancellation_token.get_atomic().load(Relaxed) {
+            return Poll::Ready(Err(io::Error::other("cancelled")));
+        }
+        self.inner.as_mut().poll_read(cx, buf).map_err(hide_kind)
     }
 }
 
@@ -273,6 +309,7 @@ fn cancelled() -> io::Error {
 struct Request {
     client: Arc<dyn HttpClient>,
     runtime: Handle,
+    cancellation_token: GitCancellationToken,
     url: String,
     base_url: String,
     headers: HeaderMap,
@@ -292,7 +329,10 @@ impl Request {
             Ok(response) => {
                 let headers = Cursor::new(header_lines(&response.headers));
                 let _ = self.headers_tx.send(Ok(Box::new(headers)));
-                let body = SyncIoBridge::new(response.body);
+                let body = SyncIoBridge::new(Body {
+                    inner: response.body,
+                    cancellation_token: self.cancellation_token,
+                });
                 self.body_tx.send(Ok(Box::new(body)))
             }
             Err(err) => self.headers_tx.send(Err(err)),
