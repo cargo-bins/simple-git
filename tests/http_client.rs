@@ -24,6 +24,8 @@ struct Server {
     redirect: Option<&'static str>,
     /// The status of each response.
     status: StatusCode,
+    /// Answer with a 401 without this header.
+    authorization: Option<&'static str>,
     /// Redirect the second request, which is a POST, instead.
     redirect_post: bool,
     /// The url and headers of each request.
@@ -73,8 +75,18 @@ impl Server {
         // An empty chunk is not the end.
         let chunks = [Vec::new(), body].map(|chunk| Ok(chunk.into()));
         let body: HttpBody = Box::pin(stream::iter(chunks));
+        let authorized = self.authorization.is_none_or(|value| {
+            request
+                .headers()
+                .get(AUTHORIZATION)
+                .is_some_and(|v| v == value)
+        });
         let response = Response::builder()
-            .status(self.status)
+            .status(if authorized {
+                self.status
+            } else {
+                StatusCode::UNAUTHORIZED
+            })
             .header(
                 CONTENT_TYPE,
                 format!("application/x-git-upload-pack-{kind}"),
@@ -106,6 +118,7 @@ fn server(redirect: Option<&'static str>) -> (tempfile::TempDir, Arc<Server>) {
         dir: dir.path().join(".git"),
         redirect,
         status: StatusCode::OK,
+        authorization: None,
         redirect_post: false,
         requests: Mutex::default(),
     };
@@ -186,6 +199,45 @@ fn sends_the_password_of_the_url() {
         assert!(url.starts_with(URL), "{url}");
         assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
         assert!(headers[AUTHORIZATION].is_sensitive());
+    }
+}
+
+#[test]
+fn asks_the_credential_helper_after_a_401() {
+    let _guard = RUNTIME.enter();
+    // The credentials are for where it moved to.
+    for redirect in [None, Some("https://moved.invalid/new")] {
+        let (_upstream, mut server) = server(redirect);
+        Arc::get_mut(&mut server).unwrap().authorization = Some("Basic dXNlcjpwYXNz");
+        let dir = tempfile::tempdir().unwrap();
+        Repository::init(dir.path()).unwrap();
+        let helper = "!f() { cat >/dev/null; test $1 = get && echo username=user && echo password=pass; }; f";
+        git(dir.path(), &["config", "credential.helper", helper]);
+        Repository::open(dir.path())
+            .unwrap()
+            .with_http_client(server.clone())
+            .fetch_head(url(), true, None)
+            .unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert!(!requests[0].1.contains_key(AUTHORIZATION));
+        for (url, headers) in &requests[1..] {
+            assert!(url.starts_with(redirect.unwrap_or(URL)), "{url}");
+            assert_eq!(headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
+        }
+    }
+}
+
+#[test]
+fn drops_the_password_of_a_redirect() {
+    let _guard = RUNTIME.enter();
+    let (_upstream, server) = server(Some("https://user:pass@moved.invalid/a%20%2Fb"));
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(server.clone());
+    repo.fetch_head(url(), true, None).unwrap();
+    for (url, _) in &server.requests.lock().unwrap()[1..] {
+        assert_eq!(url, "https://moved.invalid/a%20%2Fb/git-upload-pack");
     }
 }
 
@@ -373,7 +425,7 @@ fn reports_a_panic_of_the_client() {
             .with_http_client(Arc::new(Panics { send }));
         let err = repo.fetch_head(url(), true, None).unwrap_err();
         let err = format!("{err:?}");
-        assert!(err.contains("the HTTP client panicked"), "{err}");
+        assert!(err.contains("HTTP client panicked"), "{err}");
     }
 }
 
@@ -397,7 +449,7 @@ fn stops_when_the_runtime_shuts_down() {
             .with_http_client(Arc::new(Hangs(tx)));
         let err = repo.fetch_head(url(), true, None).unwrap_err();
         let err = format!("{err:?}");
-        assert!(err.contains("its runtime was shut down"), "{err}");
+        assert!(err.contains("runtime was shut down"), "{err}");
     });
     rx.recv().unwrap();
     // This waits for `fetch`.

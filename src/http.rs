@@ -52,7 +52,8 @@ pub trait HttpClient: Send + Sync {
     /// request goes there, but `request` already did.
     ///
     /// The headers of `request` are marked sensitive, since any of them may
-    /// have credentials, while its url only does if a redirect put them there.
+    /// have credentials, while its url only does if a redirect put them in the
+    /// query.
     ///
     /// The future and the body run in one task per request, on the tokio runtime
     /// that the git operation is called on.
@@ -271,7 +272,7 @@ impl BufRead for Chunks {
             if let Some(rx) = &mut self.rx {
                 self.chunk = rx.blocking_recv().unwrap_or_else(|| {
                     Err(io::Error::other(
-                        "the HTTP client panicked, or its runtime was shut down",
+                        "request cancelled: runtime was shut down, or HTTP client panicked",
                     ))
                 })?;
                 if self.chunk.is_empty() {
@@ -357,9 +358,13 @@ impl Exchange {
                 .expect("`base_url` is a prefix of `url`");
             let new_base_url = new_url.strip_suffix(tail);
             // A redirect may have put a secret in the query.
-            let to = parse_url(new_base_url.unwrap_or(&new_url))?;
-            let Some((new_base_url, redirect_tx)) = new_base_url
-                .zip(self.redirect_tx)
+            let mut to = parse_url(new_base_url.unwrap_or(&new_url))?;
+            // Clients move them to a header, then the url of the next response
+            // would look like a redirect. They would also end up in logs.
+            to.set_user(None);
+            to.set_password(None);
+            let Some(redirect_tx) = new_base_url
+                .and(self.redirect_tx)
                 .filter(|_| is_safe_redirect(&base_url, &to, self.has_extra_headers))
             else {
                 return Err(io::Error::other(format!(
@@ -368,7 +373,7 @@ impl Exchange {
                     to.host().unwrap_or_default()
                 )));
             };
-            let _ = redirect_tx.send(new_base_url.to_owned());
+            let _ = redirect_tx.send(to.to_string());
             base_url = to;
         }
 
