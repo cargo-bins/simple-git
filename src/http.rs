@@ -48,9 +48,9 @@ pub trait HttpClient: Send + Sync {
     /// This may block: each call is made on a thread of its own, which also
     /// reads the body.
     ///
-    /// The error of either is a [`source`](std::error::Error::source) of the
-    /// [`GitError`](crate::GitError), as the same [`io::Error`] unless its kind
-    /// is [`io::ErrorKind::PermissionDenied`], then in another one.
+    /// The error of either is reported as part of the
+    /// [`GitError`](crate::GitError), but whether a source can be downcast to
+    /// it depends on the features of gix.
     fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)>;
 }
 
@@ -209,10 +209,7 @@ impl Exchange {
         mut headers_tx: pipe::Writer,
         mut body_tx: pipe::Writer,
     ) {
-        // Else gix would only say that the headers of the response are missing.
-        let result = catch_unwind(AssertUnwindSafe(|| self.send(&mut request_body)))
-            .unwrap_or_else(|_| Err(io::Error::other("the HTTP client panicked")));
-        let mut response = match result {
+        let mut response = match self.send(&mut request_body) {
             Ok(response) => response,
             Err(err) => return drop(headers_tx.channel.send(Err(err))),
         };
@@ -223,8 +220,8 @@ impl Exchange {
             }
         }
         drop(headers_tx);
-        if let Err(err) = io::copy(response.body_mut(), &mut body_tx) {
-            let _ = body_tx.channel.send(Err(client_error(err)));
+        if let Err(err) = call_client(|| io::copy(response.body_mut(), &mut body_tx)) {
+            let _ = body_tx.channel.send(Err(err));
         }
     }
 
@@ -239,7 +236,7 @@ impl Exchange {
         *request.uri_mut() = url.parse().map_err(io::Error::other)?;
         *request.headers_mut() = self.headers;
 
-        let (new_url, response) = self.client.send(request).map_err(client_error)?;
+        let (new_url, response) = call_client(|| self.client.send(request))?;
         let mut base_url = parse_url(&self.base_url)?;
         if new_url != url {
             // A redirect may have put a secret in the query.
@@ -284,12 +281,13 @@ impl Exchange {
     }
 }
 
-/// gix takes `PermissionDenied` for a 401, so it would ask for credentials and
-/// drop the error.
-fn client_error(err: io::Error) -> io::Error {
-    match err.kind() {
-        io::ErrorKind::PermissionDenied => io::Error::other(err),
-        _ => err,
+/// Report a panic, and hide the kind of an error, as gix acts on some instead of
+/// returning the error: it takes `PermissionDenied` for a 401, reads on after
+/// `Interrupted` and may take `UnexpectedEof` for a response without a pack.
+fn call_client<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result.map_err(io::Error::other),
+        Err(_) => Err(io::Error::other("the HTTP client panicked")),
     }
 }
 

@@ -1,8 +1,6 @@
 use std::{
-    error::Error,
     fs, io,
     io::{Cursor, Write},
-    iter,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -277,6 +275,7 @@ fn names_the_url_of_a_failed_request() {
 }
 
 /// Fails to send a request, or to read the body of the response.
+#[derive(Clone, Copy)]
 struct Fails {
     send: bool,
     kind: io::ErrorKind,
@@ -295,7 +294,7 @@ impl HttpClient for Fails {
         }
         let response = Response::builder()
             .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
-            .body(Box::new(Fails { ..*self }) as HttpBody)
+            .body(Box::new(*self) as HttpBody)
             .unwrap();
         Ok((request.uri().to_string(), response))
     }
@@ -309,19 +308,25 @@ impl io::Read for Fails {
 
 #[test]
 fn keeps_the_error_of_the_client() {
-    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::PermissionDenied] {
+    for kind in [
+        io::ErrorKind::TimedOut,
+        // gix acts on these.
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::UnexpectedEof,
+    ] {
         for send in [true, false] {
+            // `Read` retries after this one.
+            if !send && kind == io::ErrorKind::Interrupted {
+                continue;
+            }
             let dir = tempfile::tempdir().unwrap();
             let repo = Repository::init(dir.path())
                 .unwrap()
                 .with_http_client(Arc::new(Fails { send, kind }));
             let err = repo.fetch_head(url(), true, None).unwrap_err();
-            let err = iter::successors(Some(&err as &(dyn Error + 'static)), |&err| err.source())
-                .find_map(|err| err.downcast_ref::<io::Error>())
-                .unwrap();
-            assert_eq!(err.to_string(), "expected by this test");
-            // gix takes `PermissionDenied` for a 401.
-            assert_eq!(err.kind() == kind, kind == io::ErrorKind::TimedOut);
+            let err = format!("{err:?}");
+            assert!(err.contains("expected by this test"), "{kind}: {err}");
         }
     }
 }
