@@ -58,11 +58,13 @@ pub trait HttpClient: Send + Sync {
     /// The future runs in a task on the tokio runtime that the git operation is
     /// called on.
     ///
-    /// The body is polled by the thread of the operation. A timer in it, e.g. the
-    /// read timeout of reqwest, panics if the runtime shuts down meanwhile, unless
-    /// the [`GitCancellationToken`] of the operation is cancelled before, e.g. by
+    /// The body is polled by the thread of the operation, until its
+    /// [`GitCancellationToken`] is cancelled. A timer in the body, e.g. the read
+    /// timeout of reqwest, panics when polled after the runtime has shut down. To
+    /// make that unlikely, hold
     /// [`cancel_on_drop`](GitCancellationToken::cancel_on_drop) in the task that
-    /// waits for the operation. The body has to end or fail then.
+    /// waits for the operation: a runtime drops its tasks before it stops its
+    /// timers. The body has to end or fail when the runtime shuts down.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError), and can
     /// be taken back with
@@ -277,15 +279,19 @@ impl Read for Reader {
         if let Some(response) = self.response.take() {
             self.part = Some(response.blocking_recv().map_err(|_| cancelled())??);
         }
-        let mut part = self.part.take().ok_or_else(cancelled)?;
+        // Put back unless reading it fails: that error is returned as it is, once.
+        let mut part = self
+            .part
+            .take()
+            .ok_or_else(|| io::Error::other("response already failed"))?;
         let len = part.read(buf)?;
         self.part = Some(part);
         Ok(len)
     }
 }
 
-/// The body of a response, until the operation is cancelled: polling a timer
-/// panics once the runtime has shut down.
+/// The body of a response, until the operation is cancelled, see
+/// [`HttpClient::send`].
 struct Body {
     inner: HttpBody,
     cancellation_token: GitCancellationToken,
@@ -432,7 +438,8 @@ fn header_lines(headers: &HeaderMap) -> Vec<u8> {
     lines
 }
 
-/// Like gix, skip a line of `http.extraHeader` that isn't a header.
+/// Like gix, skip a line of `http.extraHeader` that isn't a header. Only the
+/// value may have spaces around it.
 fn append_header(headers: &mut HeaderMap, line: &str) {
     if let Some((name, value)) = line.split_once(':') {
         if let (Ok(name), Ok(mut value)) = (
