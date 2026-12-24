@@ -59,7 +59,8 @@ pub trait HttpClient: Send + Sync {
     /// called on, while the thread of the operation reads the body. If the runtime
     /// shuts down, both are dropped, and the operation fails.
     ///
-    /// The error of either is part of the [`GitError`](crate::GitError).
+    /// The error of either is part of the [`GitError`](crate::GitError), found with
+    /// [`downcast_any_ref`](crate::GitError::downcast_any_ref).
     fn send(
         &self,
         url: String,
@@ -429,9 +430,14 @@ fn hide_kind_from_gix(err: io::Error) -> io::Error {
     match err.kind() {
         io::ErrorKind::PermissionDenied
         | io::ErrorKind::Interrupted
-        | io::ErrorKind::UnexpectedEof => io::Error::other(err),
-        _ => err,
+        | io::ErrorKind::UnexpectedEof => {}
+        _ => return err,
     }
+    if err.get_ref().is_none() {
+        // An OS error, or only a kind.
+        return io::Error::other(err);
+    }
+    io::Error::other(err.into_inner().unwrap())
 }
 
 fn parse_url(url: &str) -> io::Result<Url> {

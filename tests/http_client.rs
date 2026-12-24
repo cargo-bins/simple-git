@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fs,
+    fmt, fs,
     future::{self, Future},
     io,
     io::{Cursor, Write},
@@ -378,6 +378,17 @@ fn names_the_url_of_a_failed_request() {
     );
 }
 
+#[derive(Debug, PartialEq)]
+struct Expected(io::ErrorKind);
+
+impl fmt::Display for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected by this test")
+    }
+}
+
+impl Error for Expected {}
+
 /// Fails to send a request, or to read the body of the response.
 #[derive(Clone, Copy)]
 struct Fails {
@@ -387,7 +398,7 @@ struct Fails {
 
 impl Fails {
     fn error(&self) -> io::Error {
-        io::Error::new(self.kind, "expected by this test")
+        io::Error::new(self.kind, Expected(self.kind))
     }
 }
 
@@ -436,6 +447,9 @@ fn reports_an_error_of_the_client() {
                     .downcast_ref::<io::Error>()
                     .is_some_and(|err| err.kind() == kind)));
             }
+            assert_eq!(err.downcast_any_ref(), Some(&Expected(kind)));
+            let io_err: &io::Error = err.downcast_any_ref().unwrap();
+            assert!(io_err.get_ref().unwrap().is::<Expected>(), "{kind}");
             let err = format!("{err:?}");
             assert!(err.contains("expected by this test"), "{kind}: {err}");
         }
