@@ -1,14 +1,12 @@
 use std::{
     any::Any,
-    future::{poll_fn, Future},
-    io::{self, BufRead, Read, Write},
+    future::Future,
+    io::{self, BufReader, Cursor, Read},
     mem,
     pin::Pin,
     sync::Arc,
 };
 
-use bytes::{Buf, Bytes};
-use futures_core::Stream;
 use gix::{
     bstr::ByteSlice,
     protocol::transport::client::{
@@ -27,9 +25,11 @@ use http::{
     Method, Request, Response, StatusCode,
 };
 use tokio::{
+    io::{duplex, AsyncRead, AsyncReadExt, DuplexStream},
     runtime::Handle,
-    sync::{mpsc, oneshot},
+    sync::oneshot,
 };
+use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
 use crate::{error::HttpClientError, GitUrl};
@@ -55,8 +55,8 @@ pub trait HttpClient: Send + Sync {
     /// have credentials, while its url only does if a redirect put them in the
     /// query.
     ///
-    /// The future and the body run in one task per request, on the tokio runtime
-    /// that the git operation is called on.
+    /// The future and the body run in tasks on the tokio runtime that the git
+    /// operation is called on.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError), and can
     /// be taken back with
@@ -68,8 +68,8 @@ pub trait HttpClient: Send + Sync {
 pub type HttpResponseFuture<'a> =
     Pin<Box<dyn Future<Output = io::Result<(String, Response<HttpBody>)>> + Send + 'a>>;
 
-/// The body of a response, in chunks as they arrive.
-pub type HttpBody = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+/// The body of a response.
+pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
 
 /// Fetch from the remote of `connection` with `client`, if it is an HTTP(S)
 /// one.
@@ -119,7 +119,8 @@ struct Backend {
     redirected_base_url: Option<String>,
 }
 
-type StreamedResponse = PostResponse<Chunks, Chunks, RequestBody>;
+type BodyReader = BufReader<Body>;
+type HttpResponse = PostResponse<BodyReader, BodyReader, SyncIoBridge<DuplexStream>>;
 
 impl Backend {
     /// Send the request in a task: gix writes the body of the request after this
@@ -131,7 +132,7 @@ impl Backend {
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         redirect_tx: Option<oneshot::Sender<String>>,
-    ) -> StreamedResponse {
+    ) -> HttpResponse {
         let mut header_map = HeaderMap::new();
         for line in headers {
             append_header(&mut header_map, line.as_ref());
@@ -140,25 +141,35 @@ impl Backend {
             append_header(&mut header_map, line);
         }
 
+        let mut request = Request::new(Vec::new());
+        *request.method_mut() = method;
+        *request.headers_mut() = header_map;
         let exchange = Exchange {
             client: self.client.clone(),
-            method,
+            request,
             url: url.to_owned(),
             base_url: base_url.to_owned(),
-            headers: header_map,
             has_extra_headers: !self.extra_headers.is_empty(),
             redirect_tx,
         };
-        let (post_body, request_body) = RequestBody::new();
-        let (headers_tx, headers) = Chunks::new();
-        let (body_tx, body) = Chunks::new();
-        self.runtime.spawn(
-            exchange
-                .run(request_body, headers_tx, body_tx)
-                .in_current_span(),
-        );
+        let (post_body, request_body) = duplex(8 * 1024);
+        let (headers_tx, headers) = Body::new(&self.runtime);
+        let (body_tx, body) = Body::new(&self.runtime);
+        let task = async move {
+            // An error to send means that gix doesn't want the rest.
+            let _ = match exchange.send(request_body).await {
+                Ok(response) => {
+                    let (response, body) = response.into_parts();
+                    let headers = Cursor::new(header_lines(&response.headers));
+                    let _ = headers_tx.send(Ok(Box::pin(headers)));
+                    body_tx.send(Ok(body))
+                }
+                Err(err) => headers_tx.send(Err(err)),
+            };
+        };
+        self.runtime.spawn(task.in_current_span());
         PostResponse {
-            post_body,
+            post_body: SyncIoBridge::new_with_handle(post_body, self.runtime.clone()),
             headers,
             body,
         }
@@ -166,16 +177,16 @@ impl Backend {
 }
 
 impl Http for Backend {
-    type Headers = Chunks;
-    type ResponseBody = Chunks;
-    type PostBody = RequestBody;
+    type Headers = BodyReader;
+    type ResponseBody = BodyReader;
+    type PostBody = SyncIoBridge<DuplexStream>;
 
     fn get(
         &mut self,
         url: &str,
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> gix::error::Result<GetResponse<Chunks, Chunks>> {
+    ) -> gix::error::Result<GetResponse<BodyReader, BodyReader>> {
         // As in git, only this first request may be redirected.
         let (redirect_tx, redirect) = oneshot::channel();
         // This drops the body of the request, so that it is sent.
@@ -193,7 +204,7 @@ impl Http for Backend {
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         // What a fetch sends always fits into memory.
         _: PostBodyDataKind,
-    ) -> gix::error::Result<StreamedResponse> {
+    ) -> gix::error::Result<HttpResponse> {
         Ok(self.request(Method::POST, url, base_url, headers, None))
     }
 
@@ -209,147 +220,74 @@ impl Http for Backend {
     }
 }
 
-/// The body of a request, sent once gix drops it.
-struct RequestBody {
+/// Reads what a task sends, blocking.
+struct Body {
+    runtime: Handle,
+    source: Option<oneshot::Receiver<io::Result<HttpBody>>>,
+    /// `None` until it is received, and after its end or an error.
+    body: Option<HttpBody>,
     buf: Vec<u8>,
-    tx: Option<oneshot::Sender<Vec<u8>>>,
 }
 
-impl RequestBody {
-    fn new() -> (Self, oneshot::Receiver<Vec<u8>>) {
+impl Body {
+    fn new(runtime: &Handle) -> (oneshot::Sender<io::Result<HttpBody>>, BodyReader) {
         let (tx, rx) = oneshot::channel();
-        let buf = Vec::new();
-        (Self { buf, tx: Some(tx) }, rx)
+        let body = Self {
+            runtime: runtime.clone(),
+            source: Some(rx),
+            body: None,
+            buf: Vec::new(),
+        };
+        (tx, BufReader::with_capacity(32 * 1024, body))
     }
 }
 
-impl Write for RequestBody {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.buf.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for RequestBody {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(mem::take(&mut self.buf));
+impl Read for Body {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if let Some(source) = self.source.take() {
+            self.body = Some(source.blocking_recv().map_err(|_| cancelled())??);
         }
-    }
-}
-
-type ChunkSender = mpsc::Sender<io::Result<Bytes>>;
-
-/// Reads what a task sends.
-struct Chunks {
-    /// `None` after the end, which is an empty chunk, so that a task that
-    /// stopped before it isn't taken for the end.
-    rx: Option<mpsc::Receiver<io::Result<Bytes>>>,
-    chunk: Bytes,
-}
-
-impl Chunks {
-    fn new() -> (ChunkSender, Self) {
-        let (tx, rx) = mpsc::channel(1);
-        let rx = Some(rx);
-        let chunk = Bytes::new();
-        (tx, Self { rx, chunk })
-    }
-}
-
-impl Read for Chunks {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = self.fill_buf()?.read(buf)?;
-        self.consume(len);
+        let Some(mut body) = self.body.take() else {
+            return Ok(0);
+        };
+        let mut buf = mem::take(&mut self.buf);
+        buf.resize(out.len(), 0);
+        // In a task, as polling a timer of the client here panics once the runtime
+        // has shut down.
+        let read = self.runtime.spawn(async move {
+            let len = body.read(&mut buf).await.map_err(HttpClientError::wrap)?;
+            Ok::<_, io::Error>((len, buf, body))
+        });
+        let (len, buf, body) = self.runtime.block_on(read).map_err(|_| cancelled())??;
+        out[..len].copy_from_slice(&buf[..len]);
+        self.buf = buf;
+        self.body = (len != 0).then_some(body);
         Ok(len)
     }
 }
 
-impl BufRead for Chunks {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.chunk.is_empty() {
-            if let Some(rx) = &mut self.rx {
-                self.chunk = rx.blocking_recv().unwrap_or_else(|| {
-                    Err(io::Error::other(
-                        "request cancelled: runtime was shut down, or HTTP client panicked",
-                    ))
-                })?;
-                if self.chunk.is_empty() {
-                    self.rx = None;
-                }
-            }
-        }
-        Ok(&self.chunk)
-    }
-
-    fn consume(&mut self, amt: usize) {
-        self.chunk.advance(amt);
-    }
+fn cancelled() -> io::Error {
+    io::Error::other("request cancelled: runtime was shut down, or HTTP client panicked")
 }
 
 /// A request to send.
 struct Exchange {
     client: Arc<dyn HttpClient>,
-    method: Method,
+    request: Request<Vec<u8>>,
     url: String,
     base_url: String,
-    headers: HeaderMap,
     has_extra_headers: bool,
     /// Gets the new base url after a redirect, `None` if there may be none.
     redirect_tx: Option<oneshot::Sender<String>>,
 }
 
 impl Exchange {
-    /// An error to send means that gix doesn't want the rest.
-    async fn run(
-        self,
-        request_body: oneshot::Receiver<Vec<u8>>,
-        headers_tx: ChunkSender,
-        body_tx: ChunkSender,
-    ) {
-        let Ok(request_body) = request_body.await else {
-            return;
-        };
-        let (response, mut body) = match self.send(request_body).await {
-            Ok(response) => response.into_parts(),
-            Err(err) => return drop(headers_tx.send(Err(err)).await),
-        };
-        let mut headers = Vec::new();
-        for (name, value) in &response.headers {
-            headers.extend_from_slice(name.as_ref());
-            headers.push(b':');
-            headers.extend_from_slice(value.as_bytes());
-            headers.push(b'\n');
-        }
-        for chunk in [headers.into(), Bytes::new()] {
-            if headers_tx.send(Ok(chunk)).await.is_err() {
-                return;
-            }
-        }
-
-        while let Some(chunk) = poll_fn(|cx| body.as_mut().poll_next(cx)).await {
-            let chunk = chunk.map_err(HttpClientError::wrap);
-            if chunk.as_ref().is_ok_and(Bytes::is_empty) {
-                // Not the end.
-                continue;
-            }
-            let is_err = chunk.is_err();
-            if body_tx.send(chunk).await.is_err() || is_err {
-                return;
-            }
-        }
-        let _ = body_tx.send(Ok(Bytes::new())).await;
-    }
-
     /// Any status but a success is an error, as gix expects.
-    async fn send(self, body: Vec<u8>) -> io::Result<Response<HttpBody>> {
-        let mut request = Request::new(body);
-        *request.method_mut() = self.method;
+    async fn send(self, mut body: DuplexStream) -> io::Result<Response<HttpBody>> {
+        let mut request = self.request;
+        // It ends once gix drops the writer.
+        body.read_to_end(request.body_mut()).await?;
         *request.uri_mut() = self.url.parse().map_err(io::Error::other)?;
-        *request.headers_mut() = self.headers;
 
         let (new_url, response) = self
             .client
@@ -421,6 +359,18 @@ fn is_safe_redirect(from: &Url, to: &Url, has_extra_headers: bool) -> bool {
         && from.port_or_default() == to.port_or_default();
     same_origin
         || (!has_extra_headers && (to.scheme == Scheme::Https || from.scheme == Scheme::Http))
+}
+
+/// As gix reads them.
+fn header_lines(headers: &HeaderMap) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for (name, value) in headers {
+        lines.extend_from_slice(name.as_ref());
+        lines.push(b':');
+        lines.extend_from_slice(value.as_bytes());
+        lines.push(b'\n');
+    }
+    lines
 }
 
 /// Like gix, skip a line of `http.extraHeader` that isn't a header.
