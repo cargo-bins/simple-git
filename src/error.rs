@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use gix::{Error as GixError, Exn};
+use gix::{error::ClassificationMarker, Error as GixError, Exn};
 use thiserror::Error as ThisError;
 
 #[derive(Debug, ThisError)]
@@ -34,8 +34,7 @@ impl GitError {
     /// what it returns for the root is returned.
     pub fn fold<T>(self, mut f: impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
         fn inner<T>(mut exn: Exn, f: &mut impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
-            let children: Vec<_> = exn.drain_children().collect();
-            let children = children.into_iter().map(|exn| inner(exn, f)).collect();
+            let children = exn.drain_children().map(|exn| inner(exn, f)).collect();
             f(GitErrorFrame(exn), children)
         }
 
@@ -49,8 +48,12 @@ pub struct GitErrorFrame(Exn);
 
 impl GitErrorFrame {
     /// The error itself, to downcast it.
-    pub fn error(&self) -> &(dyn Error + Send + Sync + 'static) {
-        self.0.frame().error()
+    pub fn error(&self) -> &(dyn Error + 'static) {
+        let err = self.0.frame().error();
+        // Only a tag on its source, with the same message.
+        err.downcast_ref::<ClassificationMarker>()
+            .and_then(Error::source)
+            .unwrap_or(err)
     }
 
     /// Where the error was raised.
@@ -73,7 +76,10 @@ impl fmt::Display for GitErrorFrame {
 
 impl Error for GitErrorFrame {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.error().source()
+        // gix doesn't show these either, they only classify the error.
+        self.error()
+            .source()
+            .filter(|err| !err.is::<ClassificationMarker>())
     }
 }
 
@@ -109,19 +115,22 @@ pub type GitUrlParseError = GitError;
 
 #[cfg(test)]
 mod tests {
-    use gix::error::message;
+    use gix::error::{message, tag, Class};
 
     use super::*;
 
     #[test]
     fn folds_the_whole_tree() {
-        let a = Exn::new(io::Error::from(io::ErrorKind::NotFound)).raise(message("a"));
+        let io_err = io::Error::from(io::ErrorKind::NotFound);
+        // As gix does for a lock file, which must not show the error twice.
+        let a = Exn::new(tag(io_err, Class::Retryable)).raise(message("a"));
         let b = Exn::from(message("b"));
         let err = GitError::new(Exn::raise_all([a, b], message("root")).into());
 
         let mut io_errors = 0;
         let tree = err.fold(|frame, children: Vec<String>| {
             assert_eq!(frame.location().file(), file!());
+            assert!(frame.source().is_none());
             io_errors += usize::from(frame.error().is::<io::Error>());
             format!("{frame}{children:?}").replace('"', "")
         });

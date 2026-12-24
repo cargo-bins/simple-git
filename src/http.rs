@@ -33,8 +33,11 @@ use crate::{error::HttpClientError, GitUrl};
 /// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
 /// the proxy, is up to the client.
 pub trait HttpClient: Send + Sync {
-    /// Send `request` and wait for the headers of the response, whatever its
-    /// status is. Also returns the url that answered, after redirects.
+    /// Send `request` and wait for the headers of the response. Also returns
+    /// the url that answered, after redirects.
+    ///
+    /// Return a 401 as a response, then the credential helper of git is asked for
+    /// credentials. Any other failure can also be an error.
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
     /// sending the headers of `request` to another host, at least not
