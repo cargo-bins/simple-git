@@ -1,8 +1,7 @@
 use std::{
     error::Error,
-    fmt, io,
+    fmt,
     panic::{self, Location},
-    sync::Arc,
 };
 
 use gix::{
@@ -22,16 +21,10 @@ impl GitError {
         Self(Box::new(err))
     }
 
-    /// Take back the error of the [`HttpClient`](crate::HttpClient) that caused
-    /// this one, as the client returned it, or `Err(self)` if there is none.
-    pub fn into_http_client_error(self) -> Result<io::Error, Self> {
-        let Some(HttpClientError(err)) = self.0.downcast_any_ref() else {
-            return Err(self);
-        };
-        let err = err.clone();
-        // It has the only other reference.
-        drop(self);
-        Ok(Arc::into_inner(err).unwrap())
+    /// Find the first error of type `T` in the tree, also in an [`io::Error`](std::io::Error),
+    /// e.g. what an [`HttpClient`](crate::HttpClient) put in the one it returned.
+    pub fn downcast_any_ref<T: Error + 'static>(&self) -> Option<&T> {
+        self.0.downcast_any_ref()
     }
 
     /// Convert the tree of errors, e.g. into that of another error library:
@@ -105,39 +98,6 @@ impl Error for GitErrorFrame {
     }
 }
 
-/// Carries the error of an [`HttpClient`](crate::HttpClient) through gix, which
-/// only lends out the errors it has.
-#[derive(Debug)]
-pub(crate) struct HttpClientError(Arc<io::Error>);
-
-impl HttpClientError {
-    /// Keep the kind of `err`, unless gix would act on it and lose the error: it
-    /// takes `PermissionDenied` for a 401 and asks for credentials, reads on after
-    /// `Interrupted`, and may take `UnexpectedEof` for the end of a response
-    /// without a pack.
-    pub(crate) fn wrap(err: io::Error) -> io::Error {
-        let kind = match err.kind() {
-            io::ErrorKind::PermissionDenied
-            | io::ErrorKind::Interrupted
-            | io::ErrorKind::UnexpectedEof => io::ErrorKind::Other,
-            kind => kind,
-        };
-        io::Error::new(kind, Self(Arc::new(err)))
-    }
-}
-
-impl fmt::Display for HttpClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl Error for HttpClientError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.0.source()
-    }
-}
-
 // GixError contains Box<dyn ...> without these bounds
 // Error type doesn't have any state that can break anything
 impl panic::UnwindSafe for GitError {}
@@ -147,6 +107,8 @@ pub type GitUrlParseError = GitError;
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use gix::error::{message, tag, Class};
 
     use super::*;

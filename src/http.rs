@@ -34,7 +34,7 @@ use tokio::{
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::{error::HttpClientError, GitCancellationToken, GitUrl};
+use crate::{GitCancellationToken, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -60,9 +60,8 @@ pub trait HttpClient: Send + Sync {
     /// called on, while the thread of the operation reads the body. If the runtime
     /// shuts down, both are dropped, and the operation fails.
     ///
-    /// The error of either is part of the [`GitError`](crate::GitError), and can
-    /// be taken back with
-    /// [`into_http_client_error`](crate::GitError::into_http_client_error).
+    /// The error of either is part of the [`GitError`](crate::GitError), found with
+    /// [`downcast_any_ref`](crate::GitError::downcast_any_ref).
     fn send(
         &self,
         url: String,
@@ -308,7 +307,7 @@ impl AsyncRead for Body {
         this.inner
             .as_mut()
             .poll_read(cx, buf)
-            .map_err(HttpClientError::wrap)
+            .map_err(hide_kind_from_gix)
     }
 }
 
@@ -370,7 +369,7 @@ impl Request {
             .client
             .send(self.url.clone(), headers, self.body.take())
             .await
-            .map_err(HttpClientError::wrap)?;
+            .map_err(hide_kind_from_gix)?;
         let new_url = &response.url;
         let mut base_url = parse_url(&self.base_url)?;
         if *new_url != self.url {
@@ -421,6 +420,19 @@ impl Request {
             )));
         }
         Ok(response)
+    }
+}
+
+/// Keep the kind of an error of the client, unless gix would act on it and lose
+/// the error: it takes `PermissionDenied` for a 401 and asks for credentials,
+/// reads on after `Interrupted`, and may take `UnexpectedEof` for the end of a
+/// response without a pack.
+fn hide_kind_from_gix(err: io::Error) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::UnexpectedEof => io::Error::other(err),
+        _ => err,
     }
 }
 

@@ -1,6 +1,6 @@
 use std::{
     error::Error,
-    fs,
+    fmt, fs,
     future::{self, Future},
     io,
     io::{Cursor, Write},
@@ -371,14 +371,23 @@ fn names_the_url_of_a_failed_request() {
         .init(dir.path())
         .unwrap();
     let err = repo.fetch_head(url(), true, None).unwrap_err();
-    // It is not from the client.
-    let err = err.into_http_client_error().unwrap_err();
     let err = format!("{err:?}");
     assert!(
         err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo)"),
         "{err}"
     );
 }
+
+#[derive(Debug, PartialEq)]
+struct Expected(io::ErrorKind);
+
+impl fmt::Display for Expected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("expected by this test")
+    }
+}
+
+impl Error for Expected {}
 
 /// Fails to send a request, or to read the body of the response.
 #[derive(Clone, Copy)]
@@ -389,7 +398,7 @@ struct Fails {
 
 impl Fails {
     fn error(&self) -> io::Error {
-        io::Error::new(self.kind, "expected by this test")
+        io::Error::new(self.kind, Expected(self.kind))
     }
 }
 
@@ -415,7 +424,7 @@ impl AsyncRead for Fails {
 }
 
 #[test]
-fn gives_back_the_error_of_the_client() {
+fn reports_an_error_of_the_client() {
     let _guard = RUNTIME.enter();
     for kind in [
         io::ErrorKind::TimedOut,
@@ -438,11 +447,9 @@ fn gives_back_the_error_of_the_client() {
                     .downcast_ref::<io::Error>()
                     .is_some_and(|err| err.kind() == kind)));
             }
-            let msg = format!("{err:?}");
-            assert!(msg.contains("expected by this test"), "{kind}: {msg}");
-            let err = err.into_http_client_error().unwrap();
-            assert_eq!(err.kind(), kind);
-            assert_eq!(err.to_string(), "expected by this test");
+            assert_eq!(err.downcast_any_ref(), Some(&Expected(kind)));
+            let err = format!("{err:?}");
+            assert!(err.contains("expected by this test"), "{kind}: {err}");
         }
     }
 }
