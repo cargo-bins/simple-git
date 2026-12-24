@@ -111,11 +111,18 @@ impl Error for GitErrorFrame {
 pub(crate) struct HttpClientError(Arc<io::Error>);
 
 impl HttpClientError {
-    /// This hides the kind of `err`, as gix acts on some instead of returning the
-    /// error: it takes `PermissionDenied` for a 401, reads on after `Interrupted`
-    /// and may take `UnexpectedEof` for a response without a pack.
+    /// Keep the kind of `err`, unless gix would act on it and lose the error: it
+    /// takes `PermissionDenied` for a 401 and asks for credentials, reads on after
+    /// `Interrupted`, and may take `UnexpectedEof` for the end of a response
+    /// without a pack.
     pub(crate) fn wrap(err: io::Error) -> io::Error {
-        io::Error::other(Self(Arc::new(err)))
+        let kind = match err.kind() {
+            io::ErrorKind::PermissionDenied
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::UnexpectedEof => io::ErrorKind::Other,
+            kind => kind,
+        };
+        io::Error::new(kind, Self(Arc::new(err)))
     }
 }
 
