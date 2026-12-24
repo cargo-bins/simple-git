@@ -1,11 +1,14 @@
 use std::{
-    fs, future, io,
+    fs,
+    future::{self, Future},
+    io,
     io::{Cursor, Write},
     path::{Path, PathBuf},
     pin::Pin,
     process::{Command, Stdio},
     sync::{mpsc, Arc, LazyLock, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use http::{
@@ -13,11 +16,13 @@ use http::{
     HeaderMap, StatusCode,
 };
 use simple_git::{
-    GitReference, GitUrl, HttpBody, HttpClient, HttpResponse, HttpResponseFuture, Repository,
+    GitCancellationToken, GitReference, GitUrl, HttpBody, HttpClient, HttpResponse,
+    HttpResponseFuture, Repository,
 };
 use tokio::{
     io::{AsyncRead, ReadBuf},
     runtime::Runtime,
+    time::{sleep, Sleep},
 };
 
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
@@ -444,30 +449,69 @@ fn reports_a_panic_of_the_client() {
     assert!(err.contains("HTTP client panicked"), "{err}");
 }
 
-/// Otherwise a program that shuts down waits for it.
+/// Otherwise a program that shuts down waits for it, or a timer panics.
 #[test]
 fn stops_when_the_runtime_shuts_down() {
-    struct Hangs(mpsc::Sender<()>);
+    struct Hangs {
+        send: bool,
+        tx: mpsc::Sender<()>,
+    }
+    struct HangingBody {
+        timer: Pin<Box<Sleep>>,
+        tx: mpsc::Sender<()>,
+    }
     impl HttpClient for Hangs {
-        fn send(&self, _: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
-            self.0.send(()).unwrap();
-            Box::pin(future::pending())
+        fn send(&self, url: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
+            let tx = self.tx.clone();
+            Box::pin(async move {
+                if self.send {
+                    tx.send(()).unwrap();
+                    future::pending::<()>().await;
+                }
+                let timer = Box::pin(sleep(Duration::from_secs(3600)));
+                let body = Box::pin(HangingBody { timer, tx });
+                Ok(response(url, "advertisement", body))
+            })
+        }
+    }
+    impl AsyncRead for HangingBody {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let poll = self.timer.as_mut().poll(cx).map(Ok);
+            self.tx.send(()).unwrap();
+            poll
         }
     }
 
-    let runtime = Runtime::new().unwrap();
-    let (tx, rx) = mpsc::channel();
-    let fetch = runtime.spawn_blocking(move || {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path())
-            .unwrap()
-            .with_http_client(Arc::new(Hangs(tx)));
-        let err = repo.fetch_head(url(), true, None).unwrap_err();
-        let err = format!("{err:?}");
-        assert!(err.contains("runtime was shut down"), "{err}");
-    });
-    rx.recv().unwrap();
-    // This waits for `fetch`.
-    drop(runtime);
-    RUNTIME.block_on(fetch).unwrap();
+    for send in [true, false] {
+        let runtime = Runtime::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let token = GitCancellationToken::default();
+        let cancel_on_drop = token.clone().cancel_on_drop();
+        runtime.spawn(async move {
+            let _cancel_on_drop = cancel_on_drop;
+            future::pending::<()>().await;
+        });
+        let fetch = runtime.spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = Repository::init(dir.path())
+                .unwrap()
+                .with_http_client(Arc::new(Hangs { send, tx }));
+            let err = repo.fetch_head(url(), true, Some(token)).unwrap_err();
+            let err = format!("{err:?}");
+            let expected = if send {
+                "runtime was shut down"
+            } else {
+                "cancelled"
+            };
+            assert!(err.contains(expected), "{err}");
+        });
+        rx.recv().unwrap();
+        // This waits for `fetch`.
+        drop(runtime);
+        RUNTIME.block_on(fetch).unwrap();
+    }
 }

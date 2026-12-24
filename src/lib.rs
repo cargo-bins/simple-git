@@ -472,14 +472,16 @@ impl Repository {
             path: &Path,
             fetch: Fetch<'_>,
             http_client: Option<Arc<dyn HttpClient>>,
-            should_interrupt: &AtomicBool,
+            token: &GitCancellationToken,
         ) -> Result<gix::Repository, gix::Error> {
+            let should_interrupt = token.get_atomic();
             let mut progress = TracingProgress::new("Cloning with worktree");
 
             let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
             if let Some(client) = http_client {
+                let token = token.clone();
                 prepare = prepare.configure_connection(move |connection| {
-                    http::use_client(connection, client.clone())
+                    http::use_client(connection, client.clone(), token.clone())
                 });
             }
             match &fetch {
@@ -518,17 +520,12 @@ impl Repository {
             path.display()
         );
 
-        let should_interrupt = match &cancellation_token {
-            Some(token) => token.get_atomic(),
-            None => &AtomicBool::new(false),
-        };
-
         inner(
             url,
             path,
             Fetch::new(reference),
             http_client.clone(),
-            should_interrupt,
+            &cancellation_token.unwrap_or_default(),
         )
         .map(|repo| Self {
             http_client,
@@ -606,7 +603,7 @@ impl Repository {
             this: &Repository,
             url: Url,
             shallow: bool,
-            should_interrupt: &AtomicBool,
+            token: GitCancellationToken,
         ) -> Result<bool, gix::Error> {
             let mut repo = this.repo.to_thread_local();
             // Like cargo: no reflog for the ref update, which would need a
@@ -626,7 +623,7 @@ impl Repository {
                 .with_fetch_tags(remote::fetch::Tags::None);
             let mut connection = remote.connect(remote::Direction::Fetch)?;
             if let Some(client) = this.http_client.clone() {
-                http::use_client(&mut connection, client)?;
+                http::use_client(&mut connection, client, token.clone())?;
             }
             let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
@@ -655,7 +652,7 @@ impl Repository {
             };
             let outcome = prepare
                 .with_shallow(shallow)
-                .receive(&mut progress, should_interrupt)?;
+                .receive(&mut progress, token.get_atomic())?;
 
             let received_pack = matches!(outcome.status, remote::fetch::Status::Change { .. });
             debug!(received_pack, "Fetched HEAD");
@@ -665,16 +662,7 @@ impl Repository {
 
         debug!("Fetching HEAD of {url} (shallow: {shallow})");
 
-        inner(
-            self,
-            url.0,
-            shallow,
-            cancellation_token
-                .as_ref()
-                .map(GitCancellationToken::get_atomic)
-                .unwrap_or(&AtomicBool::new(false)),
-        )
-        .map_err(GitError::new)
+        inner(self, url.0, shallow, cancellation_token.unwrap_or_default()).map_err(GitError::new)
     }
 
     /// The refspec [`Repository::fetch_head`] fetches, the same as cargo's.
