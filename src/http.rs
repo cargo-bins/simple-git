@@ -1,10 +1,11 @@
 use std::{
     any::Any,
+    convert::Infallible,
     future::Future,
     io::{self, BufReader, Cursor, Read, Write},
     mem,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -33,7 +34,7 @@ use tokio::{
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::{GitCancellationToken, GitUrl};
+use crate::GitUrl;
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -56,15 +57,8 @@ pub trait HttpClient: Send + Sync {
     /// while `url` only does if a redirect put them in the query.
     ///
     /// The future runs in a task on the tokio runtime that the git operation is
-    /// called on.
-    ///
-    /// The body is polled by the thread of the operation, until its
-    /// [`GitCancellationToken`] is cancelled. A timer in the body, e.g. the read
-    /// timeout of reqwest, panics when polled after the runtime has shut down. To
-    /// prevent that, hold
-    /// [`cancel_on_drop`](GitCancellationToken::cancel_on_drop) in the task that
-    /// waits for the operation: a runtime drops its tasks before it stops its
-    /// timers. The body has to end or fail when the runtime shuts down.
+    /// called on, while the thread of the operation reads the body. If the runtime
+    /// shuts down, both are dropped, and the operation fails.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError).
     fn send(
@@ -96,7 +90,6 @@ pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
 pub(crate) fn use_client(
     connection: &mut Connection<'_, '_, '_, Box<dyn Transport + Send>>,
     client: Arc<dyn HttpClient>,
-    cancellation_token: GitCancellationToken,
 ) -> Result<(), gix::Error> {
     let (mut url, version) = connection
         .remote()
@@ -119,7 +112,6 @@ pub(crate) fn use_client(
     let backend = Backend {
         client,
         runtime: Handle::try_current().map_err(gix::Error::from_error)?,
-        cancellation_token,
         extra_headers: Vec::new(),
         redirected_base_url: None,
     };
@@ -135,7 +127,6 @@ pub(crate) fn use_client(
 struct Backend {
     client: Arc<dyn HttpClient>,
     runtime: Handle,
-    cancellation_token: GitCancellationToken,
     /// `http.extraHeader`
     extra_headers: Vec<String>,
     /// Where a redirect moved the repository to.
@@ -167,7 +158,6 @@ impl Backend {
         let request = Request {
             client: self.client.clone(),
             runtime: self.runtime.clone(),
-            cancellation_token: self.cancellation_token.clone(),
             url: url.to_owned(),
             base_url: base_url.to_owned(),
             headers,
@@ -285,11 +275,42 @@ impl Read for Reader {
     }
 }
 
-/// The body of a response, until the operation is cancelled, see
-/// [`HttpClient::send`].
+/// The body of a response, until the runtime shuts down.
 struct Body {
-    inner: HttpBody,
-    cancellation_token: GitCancellationToken,
+    inner: SharedBody,
+    /// Fails once the [`BodyGuard`] is dropped, to wake the thread that reads.
+    guard: oneshot::Receiver<Infallible>,
+}
+
+type SharedBody = Arc<Mutex<Option<HttpBody>>>;
+
+/// Drops the body when the task of the request is dropped. A runtime does so
+/// before it stops its timers, which panic when polled after that, e.g. the one
+/// for the read timeout of reqwest. The lock makes it wait for a running poll.
+struct BodyGuard {
+    inner: SharedBody,
+    body: oneshot::Sender<Infallible>,
+}
+
+impl Body {
+    fn new(body: HttpBody) -> (Self, BodyGuard) {
+        let inner = Arc::new(Mutex::new(Some(body)));
+        let (tx, rx) = oneshot::channel();
+        let guard = BodyGuard {
+            inner: inner.clone(),
+            body: tx,
+        };
+        (Self { inner, guard: rx }, guard)
+    }
+}
+
+impl Drop for BodyGuard {
+    fn drop(&mut self) {
+        // It is poisoned if the body panicked, then it isn't polled any more.
+        if let Ok(mut body) = self.inner.lock() {
+            *body = None;
+        }
+    }
 }
 
 impl AsyncRead for Body {
@@ -298,14 +319,13 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        let Some(_guard) = this.cancellation_token.start_poll() else {
-            return Poll::Ready(Err(io::Error::other("cancelled")));
-        };
-        this.inner
-            .as_mut()
-            .poll_read(cx, buf)
-            .map_err(hide_kind_from_gix)
+        if Pin::new(&mut self.guard).poll(cx).is_ready() {
+            return Poll::Ready(Err(cancelled()));
+        }
+        match self.inner.lock().as_deref_mut() {
+            Ok(Some(body)) => body.as_mut().poll_read(cx, buf).map_err(hide_kind_from_gix),
+            _ => Poll::Ready(Err(cancelled())),
+        }
     }
 }
 
@@ -316,7 +336,6 @@ fn cancelled() -> io::Error {
 struct Request {
     client: Arc<dyn HttpClient>,
     runtime: Handle,
-    cancellation_token: GitCancellationToken,
     url: String,
     base_url: String,
     headers: HeaderMap,
@@ -332,23 +351,26 @@ struct Request {
 impl Request {
     async fn send(mut self) {
         // An error to send means that gix doesn't want the rest.
-        let _ = match self.response().await {
+        match self.response().await {
             Ok(response) => {
                 let headers = Cursor::new(header_lines(&response.headers));
                 let _ = self.headers_tx.send(Ok(Box::new(headers)));
-                let body = SyncIoBridge::new(Body {
-                    inner: response.body,
-                    cancellation_token: self.cancellation_token,
-                });
-                self.body_tx.send(Ok(Box::new(body)))
+                let (body, mut guard) = Body::new(response.body);
+                let _ = self.body_tx.send(Ok(Box::new(SyncIoBridge::new(body))));
+                // Until gix is done with the body.
+                guard.body.closed().await;
             }
-            Err(err) => self.headers_tx.send(Err(err)),
-        };
+            Err(err) => {
+                let _ = self.headers_tx.send(Err(err));
+            }
+        }
     }
 
     /// Any status but a success is an error, as gix expects.
     async fn response(&mut self) -> io::Result<HttpResponse> {
         let headers = mem::take(&mut self.headers);
+        // gix waits until it is dropped.
+        let redirect_tx = self.redirect_tx.take();
         let response = self
             .client
             .send(self.url.clone(), headers, self.body.take())
@@ -369,7 +391,7 @@ impl Request {
             to.set_user(None);
             to.set_password(None);
             let Some(redirect_tx) = new_base_url
-                .and(self.redirect_tx.take())
+                .and(redirect_tx)
                 .filter(|_| is_safe_redirect(&base_url, &to, self.has_extra_headers))
             else {
                 return Err(io::Error::other(format!(

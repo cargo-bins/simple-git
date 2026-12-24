@@ -331,6 +331,67 @@ fn resolve_rev(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, gix::
     Err(message!("The remote has no branch, tag or commit matching {rev}").not_found_error())
 }
 
+/// Opens, creates or clones a [`Repository`], see [`Repository::builder`].
+#[derive(Clone, Default)]
+pub struct RepositoryBuilder {
+    http_client: Option<Arc<dyn HttpClient>>,
+}
+
+impl fmt::Debug for RepositoryBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RepositoryBuilder").finish_non_exhaustive()
+    }
+}
+
+impl RepositoryBuilder {
+    /// Send the HTTP(S) requests with `client`, instead of the client gix makes.
+    ///
+    /// [`RepositoryBuilder::shallow_clone_reference`] and
+    /// [`Repository::fetch_head`] then have to be called within a running tokio
+    /// runtime, but not in async code, where they panic: use
+    /// [`tokio::task::spawn_blocking`].
+    pub fn http_client(self, client: Arc<dyn HttpClient>) -> Self {
+        Self {
+            http_client: Some(client),
+        }
+    }
+
+    /// See [`Repository::open`].
+    pub fn open(&self, path: &Path) -> Result<Repository, GitError> {
+        Repository::open(path).map(|repo| self.configure(repo))
+    }
+
+    /// See [`Repository::init`].
+    pub fn init(&self, path: &Path) -> Result<Repository, GitError> {
+        Repository::init(path).map(|repo| self.configure(repo))
+    }
+
+    /// See [`Repository::shallow_clone_reference`].
+    pub fn shallow_clone_reference(
+        &self,
+        url: GitUrl,
+        path: &Path,
+        reference: GitReference<'_>,
+        cancellation_token: Option<GitCancellationToken>,
+    ) -> Result<Repository, GitError> {
+        Repository::clone_with_worktree(
+            url,
+            path,
+            reference,
+            self.http_client.clone(),
+            cancellation_token,
+        )
+        .map(|repo| self.configure(repo))
+    }
+
+    fn configure(&self, repo: Repository) -> Repository {
+        Repository {
+            http_client: self.http_client.clone(),
+            ..repo
+        }
+    }
+}
+
 pub struct Repository {
     repo: gix::ThreadSafeRepository,
     http_client: Option<Arc<dyn HttpClient>>,
@@ -352,20 +413,10 @@ impl Repository {
         }
     }
 
-    /// Send the HTTP(S) requests of [`Repository::fetch_head`] with `client`,
-    /// instead of the client gix makes.
-    ///
-    /// [`Repository::fetch_head`] then has to be called within a running tokio
-    /// runtime, but not in async code, where it panics: use
-    /// [`tokio::task::spawn_blocking`].
-    ///
-    /// To clone with it, use
-    /// [`Repository::shallow_clone_reference_with_http_client`].
-    pub fn with_http_client(self, client: Arc<dyn HttpClient>) -> Self {
-        Self {
-            http_client: Some(client),
-            ..self
-        }
+    /// Make a repository with other options than the defaults, e.g. an
+    /// [`HttpClient`].
+    pub fn builder() -> RepositoryBuilder {
+        RepositoryBuilder::default()
     }
 
     fn prepare_fetch(
@@ -451,19 +502,6 @@ impl Repository {
         Self::clone_with_worktree(url, path, reference, None, cancellation_token)
     }
 
-    /// [`Repository::shallow_clone_reference`], sending the HTTP(S) requests
-    /// with `client`, which the repository keeps, see
-    /// [`Repository::with_http_client`], also for where it can be called.
-    pub fn shallow_clone_reference_with_http_client(
-        url: GitUrl,
-        path: &Path,
-        reference: GitReference<'_>,
-        client: Arc<dyn HttpClient>,
-        cancellation_token: Option<GitCancellationToken>,
-    ) -> Result<Self, GitError> {
-        Self::clone_with_worktree(url, path, reference, Some(client), cancellation_token)
-    }
-
     fn clone_with_worktree(
         url: GitUrl,
         path: &Path,
@@ -476,16 +514,14 @@ impl Repository {
             path: &Path,
             fetch: Fetch<'_>,
             http_client: Option<Arc<dyn HttpClient>>,
-            token: &GitCancellationToken,
+            should_interrupt: &AtomicBool,
         ) -> Result<gix::Repository, gix::Error> {
-            let should_interrupt = token.get_atomic();
             let mut progress = TracingProgress::new("Cloning with worktree");
 
             let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
             if let Some(client) = http_client {
-                let token = token.clone();
                 prepare = prepare.configure_connection(move |connection| {
-                    http::use_client(connection, client.clone(), token.clone())
+                    http::use_client(connection, client.clone())
                 });
             }
             match &fetch {
@@ -524,17 +560,19 @@ impl Repository {
             path.display()
         );
 
+        let should_interrupt = match &cancellation_token {
+            Some(token) => token.get_atomic(),
+            None => &AtomicBool::new(false),
+        };
+
         inner(
             url,
             path,
             Fetch::new(reference),
-            http_client.clone(),
-            &cancellation_token.unwrap_or_default(),
-        )
-        .map(|repo| Self {
             http_client,
-            ..Self::new(repo)
-        })
+            should_interrupt,
+        )
+        .map(Self::new)
         .map_err(GitError::new)
     }
 
@@ -607,7 +645,7 @@ impl Repository {
             this: &Repository,
             url: Url,
             shallow: bool,
-            token: GitCancellationToken,
+            should_interrupt: &AtomicBool,
         ) -> Result<bool, gix::Error> {
             let mut repo = this.repo.to_thread_local();
             // Like cargo: no reflog for the ref update, which would need a
@@ -627,7 +665,7 @@ impl Repository {
                 .with_fetch_tags(remote::fetch::Tags::None);
             let mut connection = remote.connect(remote::Direction::Fetch)?;
             if let Some(client) = this.http_client.clone() {
-                http::use_client(&mut connection, client, token.clone())?;
+                http::use_client(&mut connection, client)?;
             }
             let prepare = connection.prepare_fetch(&mut progress, Default::default())?;
 
@@ -656,7 +694,7 @@ impl Repository {
             };
             let outcome = prepare
                 .with_shallow(shallow)
-                .receive(&mut progress, token.get_atomic())?;
+                .receive(&mut progress, should_interrupt)?;
 
             let received_pack = matches!(outcome.status, remote::fetch::Status::Change { .. });
             debug!(received_pack, "Fetched HEAD");
@@ -666,7 +704,16 @@ impl Repository {
 
         debug!("Fetching HEAD of {url} (shallow: {shallow})");
 
-        inner(self, url.0, shallow, cancellation_token.unwrap_or_default()).map_err(GitError::new)
+        inner(
+            self,
+            url.0,
+            shallow,
+            cancellation_token
+                .as_ref()
+                .map(GitCancellationToken::get_atomic)
+                .unwrap_or(&AtomicBool::new(false)),
+        )
+        .map_err(GitError::new)
     }
 
     /// The refspec [`Repository::fetch_head`] fetches, the same as cargo's.
