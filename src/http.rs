@@ -1,7 +1,7 @@
 use std::{
     any::Any,
     future::Future,
-    io::{self, BufReader, Cursor, Read},
+    io::{self, BufReader, Cursor, Read, Write},
     mem,
     pin::Pin,
     sync::Arc,
@@ -22,13 +22,9 @@ use gix::{
 };
 use http::{
     header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE},
-    Method, Request, Response, StatusCode,
+    StatusCode,
 };
-use tokio::{
-    io::{duplex, AsyncRead, AsyncReadExt, DuplexStream},
-    runtime::Handle,
-    sync::oneshot,
-};
+use tokio::{io::AsyncRead, runtime::Handle, sync::oneshot};
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
@@ -39,32 +35,47 @@ use crate::GitUrl;
 /// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
 /// the proxy, is up to the client.
 pub trait HttpClient: Send + Sync {
-    /// Send `request` and wait for the headers of the response. Also returns
-    /// the url that answered, after redirects.
+    /// Send a POST of `body`, or a GET without one, and wait for the headers of
+    /// the response.
     ///
     /// Return a 401 as a response, then the credential helper of git is asked for
     /// credentials. Any other failure can also be an error.
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
-    /// sending the headers of `request` to another host, at least not
+    /// sending `headers` to another host, at least not
     /// `Authorization`. A redirect of a POST, to HTTP, or to another host if
     /// there is a `http.extraHeader`, is refused afterwards, so no other
-    /// request goes there, but `request` already did.
+    /// request goes there, but this one already did.
     ///
-    /// The headers of `request` are marked sensitive, since any of them may
-    /// have credentials, while its url only does if a redirect put them in the
-    /// query.
+    /// `headers` are marked sensitive, since any of them may have credentials,
+    /// while `url` only does if a redirect put them in the query.
     ///
-    /// The future and the body run in tasks on the tokio runtime that the git
-    /// operation is called on.
+    /// The future runs in a task on the tokio runtime that the git operation is
+    /// called on. The body is read by the thread of the operation, so tokio's
+    /// timers in it, e.g. the read timeout of reqwest, panic once the runtime
+    /// has shut down.
     ///
     /// The error of either is part of the [`GitError`](crate::GitError).
-    fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_>;
+    fn send(
+        &self,
+        url: String,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> HttpResponseFuture<'_>;
 }
 
 /// The future of [`HttpClient::send`].
 pub type HttpResponseFuture<'a> =
-    Pin<Box<dyn Future<Output = io::Result<(String, Response<HttpBody>)>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send + 'a>>;
+
+/// A response to [`HttpClient::send`].
+pub struct HttpResponse {
+    /// The url that answered, after redirects.
+    pub url: String,
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: HttpBody,
+}
 
 /// The body of a response.
 pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
@@ -117,79 +128,64 @@ struct Backend {
     redirected_base_url: Option<String>,
 }
 
-type BodyReader = BufReader<Body>;
-type HttpResponse = PostResponse<BodyReader, BodyReader, SyncIoBridge<DuplexStream>>;
+type Response = PostResponse<BufReader<Reader>, BufReader<Reader>, PostBody>;
 
 impl Backend {
-    /// Send the request in a task: gix writes the body of the request after this
-    /// returned.
+    /// The request is sent once the returned `post_body` is dropped.
     fn request(
         &self,
-        method: Method,
         url: &str,
         base_url: &str,
-        headers: impl IntoIterator<Item = impl AsRef<str>>,
+        lines: impl IntoIterator<Item = impl AsRef<str>>,
+        body: Option<Vec<u8>>,
         redirect_tx: Option<oneshot::Sender<String>>,
-    ) -> HttpResponse {
-        let mut header_map = HeaderMap::new();
-        for line in headers {
-            append_header(&mut header_map, line.as_ref());
+    ) -> Response {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            append_header(&mut headers, line.as_ref());
         }
         for line in &self.extra_headers {
-            append_header(&mut header_map, line);
+            append_header(&mut headers, line);
         }
 
-        let mut request = Request::new(Vec::new());
-        *request.method_mut() = method;
-        *request.headers_mut() = header_map;
-        let exchange = Exchange {
+        let (headers_tx, headers_reader) = Reader::new();
+        let (body_tx, body_reader) = Reader::new();
+        let request = Request {
             client: self.client.clone(),
-            request,
+            runtime: self.runtime.clone(),
             url: url.to_owned(),
             base_url: base_url.to_owned(),
-            has_extra_headers: !self.extra_headers.is_empty(),
-            redirect_tx,
-        };
-        let (post_body, request_body) = duplex(8 * 1024);
-        let (headers_tx, headers) = Body::new(&self.runtime);
-        let (body_tx, body) = Body::new(&self.runtime);
-        let task = async move {
-            // An error to send means that gix doesn't want the rest.
-            let _ = match exchange.send(request_body).await {
-                Ok(response) => {
-                    let (response, body) = response.into_parts();
-                    let headers = Cursor::new(header_lines(&response.headers));
-                    let _ = headers_tx.send(Ok(Box::pin(headers)));
-                    body_tx.send(Ok(body))
-                }
-                Err(err) => headers_tx.send(Err(err)),
-            };
-        };
-        self.runtime.spawn(task.in_current_span());
-        PostResponse {
-            post_body: SyncIoBridge::new_with_handle(post_body, self.runtime.clone()),
             headers,
+            has_extra_headers: !self.extra_headers.is_empty(),
             body,
+            redirect_tx,
+            headers_tx,
+            body_tx,
+        };
+        PostResponse {
+            post_body: PostBody(Some(request)),
+            headers: headers_reader,
+            body: body_reader,
         }
     }
 }
 
 impl Http for Backend {
-    type Headers = BodyReader;
-    type ResponseBody = BodyReader;
-    type PostBody = SyncIoBridge<DuplexStream>;
+    type Headers = BufReader<Reader>;
+    type ResponseBody = BufReader<Reader>;
+    type PostBody = PostBody;
 
     fn get(
         &mut self,
         url: &str,
         base_url: &str,
         headers: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> gix::error::Result<GetResponse<BodyReader, BodyReader>> {
+    ) -> gix::error::Result<GetResponse<BufReader<Reader>, BufReader<Reader>>> {
         // As in git, only this first request may be redirected.
         let (redirect_tx, redirect) = oneshot::channel();
-        // This drops the body of the request, so that it is sent.
+        // This drops `post_body`.
         let response = self
-            .request(Method::GET, url, base_url, headers, Some(redirect_tx))
+            .request(url, base_url, headers, None, Some(redirect_tx))
             .into();
         self.redirected_base_url = redirect.blocking_recv().ok();
         Ok(response)
@@ -202,8 +198,8 @@ impl Http for Backend {
         headers: impl IntoIterator<Item = impl AsRef<str>>,
         // What a fetch sends always fits into memory.
         _: PostBodyDataKind,
-    ) -> gix::error::Result<HttpResponse> {
-        Ok(self.request(Method::POST, url, base_url, headers, None))
+    ) -> gix::error::Result<Response> {
+        Ok(self.request(url, base_url, headers, Some(Vec::new()), None))
     }
 
     fn configure(&mut self, config: &dyn Any) -> gix::error::Result {
@@ -218,49 +214,55 @@ impl Http for Backend {
     }
 }
 
-/// Reads what a task sends, blocking.
-struct Body {
-    runtime: Handle,
-    source: Option<oneshot::Receiver<io::Result<HttpBody>>>,
-    /// `None` until it is received, and after its end or an error.
-    body: Option<HttpBody>,
-    buf: Vec<u8>,
-}
+/// The writer gix gets for the body of a request, which is sent on drop.
+struct PostBody(Option<Request>);
 
-impl Body {
-    fn new(runtime: &Handle) -> (oneshot::Sender<io::Result<HttpBody>>, BodyReader) {
-        let (tx, rx) = oneshot::channel();
-        let body = Self {
-            runtime: runtime.clone(),
-            source: Some(rx),
-            body: None,
-            buf: Vec::new(),
-        };
-        (tx, BufReader::with_capacity(32 * 1024, body))
+impl Write for PostBody {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let body = self.0.as_mut().and_then(|request| request.body.as_mut());
+        body.expect("only a POST is written to").write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-impl Read for Body {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if let Some(source) = self.source.take() {
-            self.body = Some(source.blocking_recv().map_err(|_| cancelled())??);
+impl Drop for PostBody {
+    fn drop(&mut self) {
+        if let Some(request) = self.0.take() {
+            let runtime = request.runtime.clone();
+            runtime.spawn(request.send().in_current_span());
         }
-        let Some(mut body) = self.body.take() else {
-            return Ok(0);
+    }
+}
+
+/// Reads the headers or the body of a response, and waits for it at first.
+struct Reader {
+    response: Option<oneshot::Receiver<io::Result<Part>>>,
+    part: Option<Part>,
+}
+
+type Part = Box<dyn Read + Send>;
+
+impl Reader {
+    fn new() -> (oneshot::Sender<io::Result<Part>>, BufReader<Self>) {
+        let (tx, rx) = oneshot::channel();
+        let reader = Self {
+            response: Some(rx),
+            part: None,
         };
-        let mut buf = mem::take(&mut self.buf);
-        buf.resize(out.len(), 0);
-        // In a task, as polling a timer of the client here panics once the runtime
-        // has shut down.
-        let read = self.runtime.spawn(async move {
-            let len = body.read(&mut buf).await.map_err(hide_kind)?;
-            Ok::<_, io::Error>((len, buf, body))
-        });
-        let (len, buf, body) = self.runtime.block_on(read).map_err(|_| cancelled())??;
-        out[..len].copy_from_slice(&buf[..len]);
-        self.buf = buf;
-        self.body = (len != 0).then_some(body);
-        Ok(len)
+        (tx, BufReader::with_capacity(32 * 1024, reader))
+    }
+}
+
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(response) = self.response.take() {
+            self.part = Some(response.blocking_recv().map_err(|_| cancelled())??);
+        }
+        let part = self.part.as_mut().ok_or_else(cancelled)?;
+        part.read(buf).map_err(hide_kind)
     }
 }
 
@@ -268,41 +270,59 @@ fn cancelled() -> io::Error {
     io::Error::other("request cancelled: runtime was shut down, or HTTP client panicked")
 }
 
-/// A request to send.
-struct Exchange {
+struct Request {
     client: Arc<dyn HttpClient>,
-    request: Request<Vec<u8>>,
+    runtime: Handle,
     url: String,
     base_url: String,
+    headers: HeaderMap,
     has_extra_headers: bool,
+    /// `None` for a GET.
+    body: Option<Vec<u8>>,
     /// Gets the new base url after a redirect, `None` if there may be none.
     redirect_tx: Option<oneshot::Sender<String>>,
+    headers_tx: oneshot::Sender<io::Result<Part>>,
+    body_tx: oneshot::Sender<io::Result<Part>>,
 }
 
-impl Exchange {
-    /// Any status but a success is an error, as gix expects.
-    async fn send(self, mut body: DuplexStream) -> io::Result<Response<HttpBody>> {
-        let mut request = self.request;
-        // It ends once gix drops the writer.
-        body.read_to_end(request.body_mut()).await?;
-        *request.uri_mut() = self.url.parse().map_err(io::Error::other)?;
+impl Request {
+    async fn send(mut self) {
+        // An error to send means that gix doesn't want the rest.
+        let _ = match self.response().await {
+            Ok(response) => {
+                let headers = Cursor::new(header_lines(&response.headers));
+                let _ = self.headers_tx.send(Ok(Box::new(headers)));
+                let body = SyncIoBridge::new(response.body);
+                self.body_tx.send(Ok(Box::new(body)))
+            }
+            Err(err) => self.headers_tx.send(Err(err)),
+        };
+    }
 
-        let (new_url, response) = self.client.send(request).await.map_err(hide_kind)?;
+    /// Any status but a success is an error, as gix expects.
+    async fn response(&mut self) -> io::Result<HttpResponse> {
+        let headers = mem::take(&mut self.headers);
+        let response = self
+            .client
+            .send(self.url.clone(), headers, self.body.take())
+            .await
+            .map_err(hide_kind)?;
+        let new_url = &response.url;
         let mut base_url = parse_url(&self.base_url)?;
-        if new_url != self.url {
+        if *new_url != self.url {
             let tail = self
                 .url
                 .strip_prefix(&*self.base_url)
                 .expect("`base_url` is a prefix of `url`");
             let new_base_url = new_url.strip_suffix(tail);
             // A redirect may have put a secret in the query.
-            let mut to = parse_url(new_base_url.unwrap_or(&new_url))?;
+            let mut to = parse_url(new_base_url.unwrap_or(new_url))?;
             // Clients move them to a header, then the url of the next response
             // would look like a redirect. They would also end up in logs.
             to.set_user(None);
             to.set_password(None);
             let Some(redirect_tx) = new_base_url
-                .and(self.redirect_tx)
+                .and(self.redirect_tx.take())
                 .filter(|_| is_safe_redirect(&base_url, &to, self.has_extra_headers))
             else {
                 return Err(io::Error::other(format!(
@@ -315,14 +335,14 @@ impl Exchange {
             base_url = to;
         }
 
-        let status = response.status();
+        let status = response.status;
         if status == StatusCode::UNAUTHORIZED {
             // gix asks for credentials and tries again.
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 AuthenticationRequired {
                     www_authenticate: response
-                        .headers()
+                        .headers
                         .get_all(WWW_AUTHENTICATE)
                         .iter()
                         .map(|value| value.as_bytes().into())
