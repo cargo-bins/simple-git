@@ -19,7 +19,7 @@ use gix::{
 use tracing::debug;
 
 mod http;
-pub use http::{HttpBody, HttpClient};
+pub use http::{HttpBody, HttpClient, HttpResponseFuture};
 
 mod progress_tracing;
 use progress_tracing::TracingProgress;
@@ -28,7 +28,7 @@ mod cancellation_token;
 pub use cancellation_token::{GitCancelOnDrop, GitCancellationToken};
 
 mod error;
-pub use error::{GitError, GitErrorFrame, GitUrlParseError};
+pub use error::{GitError, GitUrlParseError};
 
 #[derive(Clone)]
 pub struct GitUrl(Url);
@@ -355,6 +355,8 @@ impl Repository {
     /// Send the HTTP(S) requests of [`Repository::fetch_head`] with `client`,
     /// instead of the client gix makes.
     ///
+    /// [`Repository::fetch_head`] then has to be called within a tokio runtime.
+    ///
     /// To clone with it, use
     /// [`Repository::shallow_clone_reference_with_http_client`].
     pub fn with_http_client(self, client: Arc<dyn HttpClient>) -> Self {
@@ -449,7 +451,8 @@ impl Repository {
 
     /// [`Repository::shallow_clone_reference`], sending the HTTP(S) requests
     /// with `client`, which the repository keeps, see
-    /// [`Repository::with_http_client`].
+    /// [`Repository::with_http_client`]. It has to be called within a tokio
+    /// runtime.
     pub fn shallow_clone_reference_with_http_client(
         url: GitUrl,
         path: &Path,

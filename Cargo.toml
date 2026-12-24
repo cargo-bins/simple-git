@@ -11,11 +11,14 @@ authors = ["Jiahao XU <Jiahao_XU@outlook.com>"]
 license = "Apache-2.0 OR MIT"
 
 [dependencies]
+bytes = "1"
 compact_str = "0.10.0"
 derive_destructure2 = "0.1"
+futures-core = "0.3"
 thiserror = "1.0.52"
 tokio = { version = "1.37.0", features = [
     "rt",
+    "sync",
     "time",
 ], default-features = false }
 tracing = "0.1.44"
@@ -50,4 +53,6 @@ git-max-perf-safe = []
 git-max-perf = []
 
 [dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }

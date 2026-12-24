@@ -1,16 +1,20 @@
 use std::{
     fs, io,
-    io::{Cursor, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, LazyLock, Mutex},
 };
 
+use futures_util::{future, stream};
 use http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     HeaderMap, Request, Response, StatusCode,
 };
-use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, Repository};
+use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, HttpResponseFuture, Repository};
+use tokio::runtime::Runtime;
+
+static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
 /// Answers for the repository at `dir` like a git server would, without any
 /// network.
@@ -27,7 +31,13 @@ struct Server {
 }
 
 impl HttpClient for Server {
-    fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
+    fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+        Box::pin(future::ready(self.answer(request)))
+    }
+}
+
+impl Server {
+    fn answer(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
         let mut url = request.uri().to_string();
         let mut requests = self.requests.lock().unwrap();
         requests.push((url.clone(), request.headers().clone()));
@@ -60,7 +70,9 @@ impl HttpClient for Server {
         child.stdin.take().unwrap().write_all(request.body())?;
         body.extend(child.wait_with_output()?.stdout);
 
-        let body: HttpBody = Box::new(Cursor::new(body));
+        // An empty chunk is not the end.
+        let chunks = [Vec::new(), body].map(|chunk| Ok(chunk.into()));
+        let body: HttpBody = Box::pin(stream::iter(chunks));
         let response = Response::builder()
             .status(self.status)
             .header(
@@ -108,6 +120,7 @@ fn url() -> GitUrl {
 
 #[test]
 fn clones_with_the_client() {
+    let _guard = RUNTIME.enter();
     for reference in [GitReference::DefaultBranch, GitReference::Tag("v1")] {
         let (_upstream, server) = server(None);
         let dest = tempfile::tempdir().unwrap();
@@ -131,6 +144,7 @@ fn clones_with_the_client() {
 
 #[test]
 fn fetches_with_the_client() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path())
@@ -143,6 +157,7 @@ fn fetches_with_the_client() {
 
 #[test]
 fn keeps_extra_headers_of_the_git_config() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
     Repository::init(dir.path()).unwrap();
@@ -159,6 +174,7 @@ fn keeps_extra_headers_of_the_git_config() {
 
 #[test]
 fn sends_the_password_of_the_url() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(None);
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path())
@@ -175,6 +191,7 @@ fn sends_the_password_of_the_url() {
 
 #[test]
 fn follows_a_redirect_of_the_repository() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some("https://moved.invalid/new"));
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path())
@@ -193,6 +210,7 @@ fn follows_a_redirect_of_the_repository() {
 
 #[test]
 fn refuses_a_redirect_to_http() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some("http://user:pass@git.invalid/repo"));
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path())
@@ -207,6 +225,7 @@ fn refuses_a_redirect_to_http() {
 /// The client may spell the same url in another way, which isn't a redirect.
 #[test]
 fn keeps_the_password_for_the_same_host() {
+    let _guard = RUNTIME.enter();
     let (_upstream, server) = server(Some(URL));
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path())
@@ -224,6 +243,7 @@ fn keeps_the_password_for_the_same_host() {
 /// Else the next request would have the password, for another host.
 #[test]
 fn refuses_a_redirect_of_a_later_request() {
+    let _guard = RUNTIME.enter();
     let (_upstream, mut server) = server(Some("https://moved.invalid/new"));
     Arc::get_mut(&mut server).unwrap().redirect_post = true;
     let dir = tempfile::tempdir().unwrap();
@@ -238,6 +258,7 @@ fn refuses_a_redirect_of_a_later_request() {
 /// `http.extraHeader` often has a token.
 #[test]
 fn does_not_send_extra_headers_to_another_host() {
+    let _guard = RUNTIME.enter();
     for (redirect, requests) in [
         ("https://moved.invalid/new", 1),
         ("https://git.invalid/new", 3),
@@ -260,6 +281,7 @@ fn does_not_send_extra_headers_to_another_host() {
 
 #[test]
 fn names_the_url_of_a_failed_request() {
+    let _guard = RUNTIME.enter();
     let (_upstream, mut server) = server(None);
     Arc::get_mut(&mut server).unwrap().status = StatusCode::NOT_FOUND;
     let dir = tempfile::tempdir().unwrap();
@@ -267,8 +289,6 @@ fn names_the_url_of_a_failed_request() {
         .unwrap()
         .with_http_client(server.clone());
     let err = repo.fetch_head(url(), true, None).unwrap_err();
-    // It is not from the client.
-    let err = err.into_http_client_error().unwrap_err();
     let err = format!("{err:?}");
     assert!(
         err.ends_with("Received HTTP status 404 Not Found for https://git.invalid/repo)"),
@@ -290,26 +310,27 @@ impl Fails {
 }
 
 impl HttpClient for Fails {
-    fn send(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
-        if self.send {
-            return Err(self.error());
-        }
-        let response = Response::builder()
-            .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
-            .body(Box::new(*self) as HttpBody)
-            .unwrap();
-        Ok((request.uri().to_string(), response))
+    fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+        Box::pin(async move {
+            if self.send {
+                return Err(self.error());
+            }
+            let body = stream::iter([Err(self.error())]);
+            Ok((request.uri().to_string(), advertisement(Box::pin(body))))
+        })
     }
 }
 
-impl io::Read for Fails {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Err(self.error())
-    }
+fn advertisement(body: HttpBody) -> Response<HttpBody> {
+    Response::builder()
+        .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
+        .body(body)
+        .unwrap()
 }
 
 #[test]
-fn gives_back_the_error_of_the_client() {
+fn reports_an_error_of_the_client() {
+    let _guard = RUNTIME.enter();
     for kind in [
         io::ErrorKind::TimedOut,
         // gix acts on these.
@@ -318,38 +339,68 @@ fn gives_back_the_error_of_the_client() {
         io::ErrorKind::UnexpectedEof,
     ] {
         for send in [true, false] {
-            // `Read` retries after this one.
-            if !send && kind == io::ErrorKind::Interrupted {
-                continue;
-            }
             let dir = tempfile::tempdir().unwrap();
             let repo = Repository::init(dir.path())
                 .unwrap()
                 .with_http_client(Arc::new(Fails { send, kind }));
             let err = repo.fetch_head(url(), true, None).unwrap_err();
-            let msg = format!("{err:?}");
-            assert!(msg.contains("expected by this test"), "{kind}: {msg}");
-            let err = err.into_http_client_error().unwrap();
-            assert_eq!(err.kind(), kind);
-            assert_eq!(err.to_string(), "expected by this test");
+            let err = format!("{err:?}");
+            assert!(err.contains("expected by this test"), "{kind}: {err}");
         }
     }
 }
 
 #[test]
 fn reports_a_panic_of_the_client() {
-    struct Panics;
+    let _guard = RUNTIME.enter();
+    struct Panics {
+        send: bool,
+    }
     impl HttpClient for Panics {
-        fn send(&self, _: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
-            panic!("expected by this test")
+        fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+            Box::pin(async move {
+                assert!(!self.send, "expected by this test");
+                let body = stream::poll_fn(|_| panic!("expected by this test"));
+                Ok((request.uri().to_string(), advertisement(Box::pin(body))))
+            })
         }
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let repo = Repository::init(dir.path())
-        .unwrap()
-        .with_http_client(Arc::new(Panics));
-    let err = repo.fetch_head(url(), true, None).unwrap_err();
-    let err = format!("{err:?}");
-    assert!(err.ends_with("the HTTP client panicked)"), "{err}");
+    for send in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path())
+            .unwrap()
+            .with_http_client(Arc::new(Panics { send }));
+        let err = repo.fetch_head(url(), true, None).unwrap_err();
+        let err = format!("{err:?}");
+        assert!(err.contains("the HTTP client panicked"), "{err}");
+    }
+}
+
+/// Otherwise a program that shuts down waits for it.
+#[test]
+fn stops_when_the_runtime_shuts_down() {
+    struct Hangs(mpsc::Sender<()>);
+    impl HttpClient for Hangs {
+        fn send(&self, _: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+            self.0.send(()).unwrap();
+            Box::pin(future::pending())
+        }
+    }
+
+    let runtime = Runtime::new().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let fetch = runtime.spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path())
+            .unwrap()
+            .with_http_client(Arc::new(Hangs(tx)));
+        let err = repo.fetch_head(url(), true, None).unwrap_err();
+        let err = format!("{err:?}");
+        assert!(err.contains("its runtime was shut down"), "{err}");
+    });
+    rx.recv().unwrap();
+    // This waits for `fetch`.
+    drop(runtime);
+    RUNTIME.block_on(fetch).unwrap();
 }
