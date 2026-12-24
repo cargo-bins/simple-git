@@ -1,18 +1,22 @@
 use std::{
-    fs, io,
-    io::Write,
+    fs, future, io,
+    io::{Cursor, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Command, Stdio},
     sync::{mpsc, Arc, LazyLock, Mutex},
+    task::{Context, Poll},
 };
 
-use futures_util::{future, stream};
 use http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
     HeaderMap, Request, Response, StatusCode,
 };
 use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, HttpResponseFuture, Repository};
-use tokio::runtime::Runtime;
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    runtime::Runtime,
+};
 
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().unwrap());
 
@@ -72,9 +76,7 @@ impl Server {
         child.stdin.take().unwrap().write_all(request.body())?;
         body.extend(child.wait_with_output()?.stdout);
 
-        // An empty chunk is not the end.
-        let chunks = [Vec::new(), body].map(|chunk| Ok(chunk.into()));
-        let body: HttpBody = Box::pin(stream::iter(chunks));
+        let body: HttpBody = Box::pin(Cursor::new(body));
         let authorized = self.authorization.is_none_or(|value| {
             request
                 .headers()
@@ -367,9 +369,18 @@ impl HttpClient for Fails {
             if self.send {
                 return Err(self.error());
             }
-            let body = stream::iter([Err(self.error())]);
-            Ok((request.uri().to_string(), advertisement(Box::pin(body))))
+            Ok((request.uri().to_string(), advertisement(Box::pin(*self))))
         })
+    }
+}
+
+impl AsyncRead for Fails {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(self.error()))
     }
 }
 
@@ -405,6 +416,7 @@ fn reports_an_error_of_the_client() {
 #[test]
 fn reports_a_panic_of_the_client() {
     let _guard = RUNTIME.enter();
+    #[derive(Clone, Copy)]
     struct Panics {
         send: bool,
     }
@@ -412,9 +424,17 @@ fn reports_a_panic_of_the_client() {
         fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
             Box::pin(async move {
                 assert!(!self.send, "expected by this test");
-                let body = stream::poll_fn(|_| panic!("expected by this test"));
-                Ok((request.uri().to_string(), advertisement(Box::pin(body))))
+                Ok((request.uri().to_string(), advertisement(Box::pin(*self))))
             })
+        }
+    }
+    impl AsyncRead for Panics {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            panic!("expected by this test")
         }
     }
 
