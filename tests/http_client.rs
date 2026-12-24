@@ -448,6 +448,8 @@ fn reports_an_error_of_the_client() {
                     .is_some_and(|err| err.kind() == kind)));
             }
             assert_eq!(err.downcast_any_ref(), Some(&Expected(kind)));
+            let io_err: &io::Error = err.downcast_any_ref().unwrap();
+            assert!(io_err.get_ref().unwrap().is::<Expected>(), "{kind}");
             let err = format!("{err:?}");
             assert!(err.contains("expected by this test"), "{kind}: {err}");
         }

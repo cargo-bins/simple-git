@@ -431,9 +431,14 @@ fn hide_kind_from_gix(err: io::Error) -> io::Error {
     match err.kind() {
         io::ErrorKind::PermissionDenied
         | io::ErrorKind::Interrupted
-        | io::ErrorKind::UnexpectedEof => io::Error::other(err),
-        _ => err,
+        | io::ErrorKind::UnexpectedEof => {}
+        _ => return err,
     }
+    if err.get_ref().is_none() {
+        // An OS error, or only a kind.
+        return io::Error::other(err);
+    }
+    io::Error::other(err.into_inner().unwrap())
 }
 
 fn parse_url(url: &str) -> io::Result<Url> {
