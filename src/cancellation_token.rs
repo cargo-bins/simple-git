@@ -1,13 +1,20 @@
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
-    Arc,
+    Arc, RwLock, RwLockReadGuard,
 };
 
 use derive_destructure2::destructure;
 
 /// Token that can be used to cancel git operation.
 #[derive(Clone, Debug, Default)]
-pub struct GitCancellationToken(Arc<AtomicBool>);
+pub struct GitCancellationToken(Arc<Inner>);
+
+#[derive(Debug, Default)]
+struct Inner {
+    cancelled: AtomicBool,
+    /// Held while the body of a response is polled.
+    polling: RwLock<()>,
+}
 
 impl GitCancellationToken {
     /// Create a guard that cancel the git operation on drop.
@@ -19,11 +26,20 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
 
     /// Cancel the git operation.
     pub fn cancel(&self) {
-        self.0.store(true, Relaxed)
+        self.0.cancelled.store(true, Relaxed);
+        // Wait for a poll that began before that.
+        drop(self.0.polling.write());
     }
 
     pub(super) fn get_atomic(&self) -> &AtomicBool {
-        &self.0
+        &self.0.cancelled
+    }
+
+    /// Hold the guard while polling, or stop if there is none, then it is
+    /// cancelled. [`Self::cancel`] returns after the poll.
+    pub(super) fn start_poll(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        let guard = self.0.polling.read().ok()?;
+        (!self.0.cancelled.load(Relaxed)).then_some(guard)
     }
 }
 

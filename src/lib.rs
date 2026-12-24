@@ -335,6 +335,7 @@ fn resolve_rev(repo: &gix::Repository, rev: &str) -> Result<gix::ObjectId, gix::
 #[derive(Clone, Default)]
 pub struct RepositoryBuilder {
     http_client: Option<Arc<dyn HttpClient>>,
+    cancellation_token: Option<GitCancellationToken>,
 }
 
 impl fmt::Debug for RepositoryBuilder {
@@ -353,6 +354,17 @@ impl RepositoryBuilder {
     pub fn http_client(self, client: Arc<dyn HttpClient>) -> Self {
         Self {
             http_client: Some(client),
+            ..self
+        }
+    }
+
+    /// Cancel [`RepositoryBuilder::shallow_clone_reference`] with `token`.
+    ///
+    /// [`Repository::fetch_head`] takes its own.
+    pub fn cancellation_token(self, token: GitCancellationToken) -> Self {
+        Self {
+            cancellation_token: Some(token),
+            ..self
         }
     }
 
@@ -372,14 +384,13 @@ impl RepositoryBuilder {
         url: GitUrl,
         path: &Path,
         reference: GitReference<'_>,
-        cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Repository, GitError> {
         Repository::clone_with_worktree(
             url,
             path,
             reference,
             self.http_client.clone(),
-            cancellation_token,
+            self.cancellation_token.clone(),
         )
         .map(|repo| self.configure(repo))
     }
@@ -394,6 +405,7 @@ impl RepositoryBuilder {
 
 pub struct Repository {
     repo: gix::ThreadSafeRepository,
+    /// For [`Repository::fetch_head`].
     http_client: Option<Arc<dyn HttpClient>>,
 }
 

@@ -5,7 +5,7 @@ use std::{
     io::{self, BufReader, Cursor, Read, Write},
     mem,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -34,7 +34,7 @@ use tokio::{
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::GitUrl;
+use crate::{GitCancellationToken, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -277,40 +277,10 @@ impl Read for Reader {
 
 /// The body of a response, until the runtime shuts down.
 struct Body {
-    inner: SharedBody,
-    /// Fails once the [`BodyGuard`] is dropped, to wake the thread that reads.
-    guard: oneshot::Receiver<Infallible>,
-}
-
-type SharedBody = Arc<Mutex<Option<HttpBody>>>;
-
-/// Drops the body when the task of the request is dropped. A runtime does so
-/// before it stops its timers, which panic when polled after that, e.g. the one
-/// for the read timeout of reqwest. The lock makes it wait for a running poll.
-struct BodyGuard {
-    inner: SharedBody,
-    body: oneshot::Sender<Infallible>,
-}
-
-impl Body {
-    fn new(body: HttpBody) -> (Self, BodyGuard) {
-        let inner = Arc::new(Mutex::new(Some(body)));
-        let (tx, rx) = oneshot::channel();
-        let guard = BodyGuard {
-            inner: inner.clone(),
-            body: tx,
-        };
-        (Self { inner, guard: rx }, guard)
-    }
-}
-
-impl Drop for BodyGuard {
-    fn drop(&mut self) {
-        // It is poisoned if the body panicked, then it isn't polled any more.
-        if let Ok(mut body) = self.inner.lock() {
-            *body = None;
-        }
-    }
+    inner: HttpBody,
+    cancellation_token: GitCancellationToken,
+    /// Wakes the thread that reads when the task of the request is dropped.
+    task: oneshot::Receiver<Infallible>,
 }
 
 impl AsyncRead for Body {
@@ -319,13 +289,17 @@ impl AsyncRead for Body {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if Pin::new(&mut self.guard).poll(cx).is_ready() {
+        let this = &mut *self;
+        if Pin::new(&mut this.task).poll(cx).is_ready() {
             return Poll::Ready(Err(cancelled()));
         }
-        match self.inner.lock().as_deref_mut() {
-            Ok(Some(body)) => body.as_mut().poll_read(cx, buf).map_err(hide_kind_from_gix),
-            _ => Poll::Ready(Err(cancelled())),
-        }
+        let Some(_guard) = this.cancellation_token.start_poll() else {
+            return Poll::Ready(Err(cancelled()));
+        };
+        this.inner
+            .as_mut()
+            .poll_read(cx, buf)
+            .map_err(hide_kind_from_gix)
     }
 }
 
@@ -355,10 +329,21 @@ impl Request {
             Ok(response) => {
                 let headers = Cursor::new(header_lines(&response.headers));
                 let _ = self.headers_tx.send(Ok(Box::new(headers)));
-                let (body, mut guard) = Body::new(response.body);
-                let _ = self.body_tx.send(Ok(Box::new(SyncIoBridge::new(body))));
+
+                // A runtime drops its tasks, and so cancels this, before it stops
+                // its timers. They panic when polled after that, e.g. the one for
+                // the read timeout of reqwest.
+                let cancellation_token = GitCancellationToken::default();
+                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let (mut tx, task) = oneshot::channel();
+                let body = SyncIoBridge::new(Body {
+                    inner: response.body,
+                    cancellation_token,
+                    task,
+                });
+                let _ = self.body_tx.send(Ok(Box::new(body)));
                 // Until gix is done with the body.
-                guard.body.closed().await;
+                tx.closed().await;
             }
             Err(err) => {
                 let _ = self.headers_tx.send(Err(err));
