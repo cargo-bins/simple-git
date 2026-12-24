@@ -18,7 +18,7 @@ use gix::{
 use tracing::debug;
 
 mod http;
-pub use http::{HttpBody, HttpClient, HttpResponseFuture};
+pub use http::{HttpBody, HttpClient, HttpResponse, HttpResponseFuture};
 
 mod progress_tracing;
 use progress_tracing::TracingProgress;

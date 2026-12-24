@@ -10,9 +10,11 @@ use std::{
 
 use http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
-    HeaderMap, Request, Response, StatusCode,
+    HeaderMap, StatusCode,
 };
-use simple_git::{GitReference, GitUrl, HttpBody, HttpClient, HttpResponseFuture, Repository};
+use simple_git::{
+    GitReference, GitUrl, HttpBody, HttpClient, HttpResponse, HttpResponseFuture, Repository,
+};
 use tokio::{
     io::{AsyncRead, ReadBuf},
     runtime::Runtime,
@@ -37,18 +39,27 @@ struct Server {
 }
 
 impl HttpClient for Server {
-    fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
-        Box::pin(future::ready(self.answer(request)))
+    fn send(
+        &self,
+        url: String,
+        headers: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> HttpResponseFuture<'_> {
+        Box::pin(future::ready(self.answer(url, headers, body)))
     }
 }
 
 impl Server {
-    fn answer(&self, request: Request<Vec<u8>>) -> io::Result<(String, Response<HttpBody>)> {
-        let mut url = request.uri().to_string();
+    fn answer(
+        &self,
+        mut url: String,
+        headers: HeaderMap,
+        request_body: Option<Vec<u8>>,
+    ) -> io::Result<HttpResponse> {
         let mut requests = self.requests.lock().unwrap();
-        requests.push((url.clone(), request.headers().clone()));
+        requests.push((url.clone(), headers.clone()));
 
-        let protocol = request.headers()["git-protocol"].to_str().unwrap();
+        let protocol = headers["git-protocol"].to_str().unwrap();
         let mut command = Command::new("git");
         command
             .args(["upload-pack", "--stateless-rpc"])
@@ -56,6 +67,7 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let (kind, mut body) = if url.ends_with("/info/refs?service=git-upload-pack") {
+            assert!(request_body.is_none());
             if let (Some(base), 1, false) = (self.redirect, requests.len(), self.redirect_post) {
                 url = format!("{base}/info/refs?service=git-upload-pack");
             }
@@ -73,29 +85,31 @@ impl Server {
         };
 
         let mut child = command.arg(&self.dir).spawn()?;
-        child.stdin.take().unwrap().write_all(request.body())?;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&request_body.unwrap_or_default())?;
+        drop(stdin);
         body.extend(child.wait_with_output()?.stdout);
 
-        let body: HttpBody = Box::pin(Cursor::new(body));
-        let authorized = self.authorization.is_none_or(|value| {
-            request
-                .headers()
-                .get(AUTHORIZATION)
-                .is_some_and(|v| v == value)
-        });
-        let response = Response::builder()
-            .status(if authorized {
-                self.status
-            } else {
-                StatusCode::UNAUTHORIZED
-            })
-            .header(
-                CONTENT_TYPE,
-                format!("application/x-git-upload-pack-{kind}"),
-            )
-            .body(body)
-            .unwrap();
-        Ok((url, response))
+        let authorized = self
+            .authorization
+            .is_none_or(|value| headers.get(AUTHORIZATION).is_some_and(|v| v == value));
+        let mut response = response(url, kind, Box::pin(Cursor::new(body)));
+        response.status = if authorized {
+            self.status
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        Ok(response)
+    }
+}
+
+fn response(url: String, kind: &str, body: HttpBody) -> HttpResponse {
+    let content_type = format!("application/x-git-upload-pack-{kind}");
+    HttpResponse {
+        url,
+        status: StatusCode::OK,
+        headers: HeaderMap::from_iter([(CONTENT_TYPE, content_type.parse().unwrap())]),
+        body,
     }
 }
 
@@ -366,12 +380,12 @@ impl Fails {
 }
 
 impl HttpClient for Fails {
-    fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+    fn send(&self, url: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
         Box::pin(async move {
             if self.send {
                 return Err(self.error());
             }
-            Ok((request.uri().to_string(), advertisement(Box::pin(*self))))
+            Ok(response(url, "advertisement", Box::pin(*self)))
         })
     }
 }
@@ -384,13 +398,6 @@ impl AsyncRead for Fails {
     ) -> Poll<io::Result<()>> {
         Poll::Ready(Err(self.error()))
     }
-}
-
-fn advertisement(body: HttpBody) -> Response<HttpBody> {
-    Response::builder()
-        .header(CONTENT_TYPE, "application/x-git-upload-pack-advertisement")
-        .body(body)
-        .unwrap()
 }
 
 #[test]
@@ -421,37 +428,20 @@ fn gives_back_the_error_of_the_client() {
 #[test]
 fn reports_a_panic_of_the_client() {
     let _guard = RUNTIME.enter();
-    #[derive(Clone, Copy)]
-    struct Panics {
-        send: bool,
-    }
+    struct Panics;
     impl HttpClient for Panics {
-        fn send(&self, request: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
-            Box::pin(async move {
-                assert!(!self.send, "expected by this test");
-                Ok((request.uri().to_string(), advertisement(Box::pin(*self))))
-            })
-        }
-    }
-    impl AsyncRead for Panics {
-        fn poll_read(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            panic!("expected by this test")
+        fn send(&self, _: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
+            Box::pin(async { panic!("expected by this test") })
         }
     }
 
-    for send in [true, false] {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path())
-            .unwrap()
-            .with_http_client(Arc::new(Panics { send }));
-        let err = repo.fetch_head(url(), true, None).unwrap_err();
-        let err = format!("{err:?}");
-        assert!(err.contains("HTTP client panicked"), "{err}");
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path())
+        .unwrap()
+        .with_http_client(Arc::new(Panics));
+    let err = repo.fetch_head(url(), true, None).unwrap_err();
+    let err = format!("{err:?}");
+    assert!(err.contains("HTTP client panicked"), "{err}");
 }
 
 /// Otherwise a program that shuts down waits for it.
@@ -459,7 +449,7 @@ fn reports_a_panic_of_the_client() {
 fn stops_when_the_runtime_shuts_down() {
     struct Hangs(mpsc::Sender<()>);
     impl HttpClient for Hangs {
-        fn send(&self, _: Request<Vec<u8>>) -> HttpResponseFuture<'_> {
+        fn send(&self, _: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
             self.0.send(()).unwrap();
             Box::pin(future::pending())
         }
