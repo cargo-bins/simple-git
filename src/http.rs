@@ -304,7 +304,7 @@ impl AsyncRead for Body {
         self.inner
             .as_mut()
             .poll_read(cx, buf)
-            .map_err(to_other_kind)
+            .map_err(hide_kind_from_gix)
     }
 }
 
@@ -352,7 +352,7 @@ impl Request {
             .client
             .send(self.url.clone(), headers, self.body.take())
             .await
-            .map_err(to_other_kind)?;
+            .map_err(hide_kind_from_gix)?;
         let new_url = &response.url;
         let mut base_url = parse_url(&self.base_url)?;
         if *new_url != self.url {
@@ -406,12 +406,17 @@ impl Request {
     }
 }
 
-/// Make the kind of an error of the client `Other`, as gix acts on some kinds
-/// instead of returning the error: it takes `PermissionDenied` for a 401, reads
-/// on after `Interrupted` and may take `UnexpectedEof` for a response without a
-/// pack.
-fn to_other_kind(err: io::Error) -> io::Error {
-    io::Error::other(err)
+/// Keep the kind of an error of the client, unless gix would act on it and lose
+/// the error: it takes `PermissionDenied` for a 401 and asks for credentials,
+/// reads on after `Interrupted`, and may take `UnexpectedEof` for the end of a
+/// response without a pack.
+fn hide_kind_from_gix(err: io::Error) -> io::Error {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::Interrupted
+        | io::ErrorKind::UnexpectedEof => io::Error::other(err),
+        _ => err,
+    }
 }
 
 fn parse_url(url: &str) -> io::Result<Url> {
