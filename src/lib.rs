@@ -355,7 +355,9 @@ impl Repository {
     /// Send the HTTP(S) requests of [`Repository::fetch_head`] with `client`,
     /// instead of the client gix makes.
     ///
-    /// [`Repository::fetch_head`] then has to be called within a tokio runtime.
+    /// [`Repository::fetch_head`] then has to be called within a running tokio
+    /// runtime, but not in async code, where it panics: use
+    /// [`tokio::task::spawn_blocking`].
     ///
     /// To clone with it, use
     /// [`Repository::shallow_clone_reference_with_http_client`].
@@ -451,8 +453,7 @@ impl Repository {
 
     /// [`Repository::shallow_clone_reference`], sending the HTTP(S) requests
     /// with `client`, which the repository keeps, see
-    /// [`Repository::with_http_client`]. It has to be called within a tokio
-    /// runtime.
+    /// [`Repository::with_http_client`], also for where it can be called.
     pub fn shallow_clone_reference_with_http_client(
         url: GitUrl,
         path: &Path,
