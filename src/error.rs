@@ -64,13 +64,18 @@ impl GitErrorFrame {
 
 impl fmt::Debug for GitErrorFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.error(), f)
+        fmt::Display::fmt(self, f)
     }
 }
 
 impl fmt::Display for GitErrorFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.error(), f)
+        let err = self.error();
+        // It shows the rest of the config, which may have credentials.
+        if let Some(err) = err.downcast_ref::<gix::config::parse::Error>() {
+            return write!(f, "cannot parse line {}", err.line_number());
+        }
+        fmt::Display::fmt(err, f)
     }
 }
 
@@ -156,5 +161,20 @@ mod tests {
         });
         assert_eq!(tree, "root[a[entity not found[]], b[]]");
         assert_eq!(io_errors, 1);
+    }
+
+    #[test]
+    fn fold_hides_the_content_of_a_broken_config() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::Repository::init(dir.path()).unwrap();
+        // gix shows only 10 characters of the rest if it is UTF-8.
+        let config = b"[core]\n[remote \"a\"\nurl = https://user:pass@example.com\n# \xff";
+        std::fs::write(dir.path().join(".git/config"), config).unwrap();
+
+        let err = crate::Repository::open(dir.path()).unwrap_err();
+        let mut messages = Vec::new();
+        err.fold(|frame, _: Vec<()>| messages.push(format!("{frame} {frame:?}")));
+        assert_eq!(messages[0], "cannot parse line 2 cannot parse line 2");
+        assert!(!messages.concat().contains("pass"), "{messages:?}");
     }
 }
