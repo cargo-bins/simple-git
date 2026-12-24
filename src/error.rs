@@ -1,6 +1,11 @@
-use std::{error::Error, fmt, io, panic, sync::Arc};
+use std::{
+    error::Error,
+    fmt, io,
+    panic::{self, Location},
+    sync::Arc,
+};
 
-use gix::Error as GixError;
+use gix::{Error as GixError, Exn};
 use thiserror::Error as ThisError;
 
 #[derive(Debug, ThisError)]
@@ -22,6 +27,53 @@ impl GitError {
         // It has the only other reference.
         drop(self);
         Ok(Arc::into_inner(err).unwrap())
+    }
+
+    /// Convert the tree of errors, e.g. into that of another error library:
+    /// `f` gets each error with what it returned for those that caused it, and
+    /// what it returns for the root is returned.
+    pub fn fold<T>(self, mut f: impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
+        fn inner<T>(mut exn: Exn, f: &mut impl FnMut(GitErrorFrame, Vec<T>) -> T) -> T {
+            let children: Vec<_> = exn.drain_children().collect();
+            let children = children.into_iter().map(|exn| inner(exn, f)).collect();
+            f(GitErrorFrame(exn), children)
+        }
+
+        inner(self.0.into_exn(), &mut f)
+    }
+}
+
+/// An error in the tree of a [`GitError`], without those that caused it, except
+/// for its own [`source`](Error::source).
+pub struct GitErrorFrame(Exn);
+
+impl GitErrorFrame {
+    /// The error itself, to downcast it.
+    pub fn error(&self) -> &(dyn Error + Send + Sync + 'static) {
+        self.0.frame().error()
+    }
+
+    /// Where the error was raised.
+    pub fn location(&self) -> &'static Location<'static> {
+        self.0.frame().location()
+    }
+}
+
+impl fmt::Debug for GitErrorFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.error(), f)
+    }
+}
+
+impl fmt::Display for GitErrorFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.error(), f)
+    }
+}
+
+impl Error for GitErrorFrame {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.error().source()
     }
 }
 
@@ -54,3 +106,26 @@ impl panic::UnwindSafe for GitError {}
 impl panic::RefUnwindSafe for GitError {}
 
 pub type GitUrlParseError = GitError;
+
+#[cfg(test)]
+mod tests {
+    use gix::error::message;
+
+    use super::*;
+
+    #[test]
+    fn folds_the_whole_tree() {
+        let a = Exn::new(io::Error::from(io::ErrorKind::NotFound)).raise(message("a"));
+        let b = Exn::from(message("b"));
+        let err = GitError::new(Exn::raise_all([a, b], message("root")).into());
+
+        let mut io_errors = 0;
+        let tree = err.fold(|frame, children: Vec<String>| {
+            assert_eq!(frame.location().file(), file!());
+            io_errors += usize::from(frame.error().is::<io::Error>());
+            format!("{frame}{children:?}").replace('"', "")
+        });
+        assert_eq!(tree, "root[a[entity not found[]], b[]]");
+        assert_eq!(io_errors, 1);
+    }
+}
