@@ -1,6 +1,5 @@
 use std::{
     any::Any,
-    convert::Infallible,
     future::Future,
     io::{self, BufReader, Cursor, Read, Write},
     mem,
@@ -288,7 +287,7 @@ struct Body {
     inner: HttpBody,
     cancellation_token: GitCancellationToken,
     /// Wakes the thread that reads when the task of the request is dropped.
-    task: oneshot::Receiver<Infallible>,
+    task: oneshot::Receiver<!>,
 }
 
 impl AsyncRead for Body {
