@@ -10,7 +10,7 @@ use gix::{
 };
 use thiserror::Error as ThisError;
 
-use crate::redact_userinfo;
+use crate::{redact_query, redact_userinfo};
 
 #[derive(Debug, ThisError)]
 #[error(transparent)]
@@ -78,7 +78,8 @@ impl fmt::Display for GitErrorFrame {
         if let Some(err) = err.downcast_ref::<Message>() {
             let message = &*err.message;
             let redacted = redact_userinfo(message).filter(|_| message.contains("://"));
-            f.write_str(redacted.as_deref().unwrap_or(message))?;
+            let message = redacted.as_deref().unwrap_or(message);
+            f.write_str(redact_query(message).as_deref().unwrap_or(message))?;
             return err
                 .values
                 .iter()
@@ -171,6 +172,15 @@ mod tests {
         let err = message!("The url \"https://user:pa/ss@example.com\" failed to parse")
             .with_input("Authorization: token");
         let expected = "The url \"https://<redacted>@example.com\" failed to parse";
+        assert_eq!(
+            fold(err.validation_error()),
+            format!("{expected} {expected}")
+        );
+        let err = message(
+            "Credentials provided for \"https://a.b/c?token\" were not accepted by the remote",
+        );
+        let expected =
+            "Credentials provided for \"https://a.b/c?<redacted>\" were not accepted by the remote";
         assert_eq!(
             fold(err.validation_error()),
             format!("{expected} {expected}")
