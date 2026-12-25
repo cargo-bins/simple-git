@@ -56,7 +56,9 @@ impl fmt::Debug for GitUrl {
 impl fmt::Display for GitUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let url = &self.0;
-        let http = matches!(url.scheme, Scheme::Http | Scheme::Https);
+        // gix takes `HTTPS` for the name of a helper, but it is logged first.
+        let scheme = url.scheme.as_str();
+        let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
         let redact_userinfo = url.password().is_some() || (url.user().is_some() && http);
         write_url(url, redact_userinfo, http, f)
     }
@@ -263,7 +265,7 @@ fn redact_url(url: &str) -> Option<String> {
         .find(['?', '#'])
         .map(|i| start + i + 1)
         .filter(|&i| {
-            let url_start = &url[..start];
+            let url_start = url[..start].to_ascii_lowercase();
             i < url.len() && (url_start.ends_with("https://") || url_start.ends_with("http://"))
         });
     Some(match (at, query) {
@@ -883,6 +885,10 @@ mod tests {
                 "https://<redacted>@example.com/repo#<redacted>",
             ),
             ("https://example.com/repo?", "https://example.com/repo?"),
+            (
+                "HTTPS://token@example.com/repo?sig=token",
+                "HTTPS://<redacted>@example.com/repo?<redacted>",
+            ),
             // Over SSH a `?` is part of the path.
             (
                 "ssh://git@github.com/owner/repo?.git",
@@ -957,6 +963,10 @@ mod tests {
             (
                 "https://user:secret@example.com/repo?sig=secret%zz",
                 "https://<redacted>@example.com/repo?<redacted>",
+            ),
+            (
+                "HTTPS://exa mple.com/repo?sig=secret",
+                "HTTPS://exa mple.com/repo?<redacted>",
             ),
             // An `@` or `"` in the query.
             (
