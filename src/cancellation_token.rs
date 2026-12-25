@@ -1,9 +1,10 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering::Relaxed},
-    Arc, RwLock, RwLockReadGuard,
+use std::{
+    mem::DropGuard,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, RwLock, RwLockReadGuard,
+    },
 };
-
-use derive_destructure2::destructure;
 
 /// Token that can be used to cancel git operation.
 #[derive(Clone, Debug, Default)]
@@ -21,7 +22,7 @@ impl GitCancellationToken {
     #[must_use = "You must assign the guard to a variable, \
 otherwise it is equivalent to `GitCancellationToken::cancel()`"]
     pub fn cancel_on_drop(self) -> GitCancelOnDrop {
-        GitCancelOnDrop(self)
+        GitCancelOnDrop(DropGuard::new(self, |token| token.cancel()))
     }
 
     /// Cancel the git operation.
@@ -44,17 +45,12 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
 }
 
 /// Guard used to cancel git operation on drop
-#[derive(Debug, destructure)]
-pub struct GitCancelOnDrop(GitCancellationToken);
+#[derive(Debug)]
+pub struct GitCancelOnDrop(DropGuard<GitCancellationToken, fn(GitCancellationToken)>);
 
-impl Drop for GitCancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel()
-    }
-}
 impl GitCancelOnDrop {
     /// Disarm the guard, return the token.
     pub fn disarm(self) -> GitCancellationToken {
-        self.destructure().0
+        DropGuard::dismiss(self.0)
     }
 }
