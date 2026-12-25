@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/cargo-bins/simple-git/compare/v0.3.4...v0.3.5) - 2026-12-25
+
+### Added
+
+- add `GitCancellationToken::is_cancelled` ([#199](https://github.com/cargo-bins/simple-git/pull/199))
+
+### Other
+
+- replace derive_destructure2 with mem::DropGuard ([#200](https://github.com/cargo-bins/simple-git/pull/200))
+
 ## [0.3.4](https://github.com/cargo-bins/simple-git/compare/v0.3.3...v0.3.4) - 2026-12-24
 
 ### Added
