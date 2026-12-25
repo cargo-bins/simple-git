@@ -223,7 +223,7 @@ impl FromStr for GitUrl {
 /// or password, with the input's userinfo replaced.
 #[cold]
 fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
-    let input = redact_userinfo(s).unwrap_or_else(|| s.to_owned());
+    let input = redact_url(s).unwrap_or_else(|| s.to_owned());
     gix::error::Message::new(format!(
         "The URL has parts the {scheme} protocol does not use"
     ))
@@ -238,12 +238,9 @@ fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
 /// same error without the secret.
 #[cold]
 fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
-    let redacted = redact_userinfo(s);
-    let redacted = redacted.as_deref().unwrap_or(s);
-    let redacted = redact_query(redacted).unwrap_or_else(|| redacted.to_owned());
-    if redacted == s {
+    let Some(redacted) = redact_url(s) else {
         return err;
-    }
+    };
     match Url::try_from(redacted.as_str()) {
         Err(err) => err,
         // The userinfo or query itself was invalid.
@@ -254,28 +251,40 @@ fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
 }
 
 /// Replace everything before the last `@`, after the `scheme://` if there is
-/// one.
+/// one, and over HTTP(S) the query and fragment.
 ///
 /// gix can split the authority at a raw `/`, `?` or `#` in a password, so this
-/// does not look for the end of the authority. On the error path, redacting
-/// too much is fine.
-fn redact_userinfo(url: &str) -> Option<String> {
-    let at = url.rfind('@')?;
-    let start = url[..at].find("://").map_or(0, |i| i + 3);
-    Some(format!("{}<redacted>{}", &url[..start], &url[at..]))
+/// does not look for the end of the authority: with an `@` after a `?`,
+/// everything is replaced. On the error path, redacting too much is fine.
+fn redact_url(url: &str) -> Option<String> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let at = url[start..].rfind('@').map(|i| start + i);
+    let query = url[start..]
+        .find(['?', '#'])
+        .map(|i| start + i + 1)
+        .filter(|&i| {
+            let url_start = &url[..start];
+            i < url.len() && (url_start.ends_with("https://") || url_start.ends_with("http://"))
+        });
+    Some(match (at, query) {
+        (None, None) => return None,
+        (Some(at), Some(query)) if query > at => {
+            format!("{}<redacted>{}<redacted>", &url[..start], &url[at..query])
+        }
+        (Some(_), Some(_)) => format!("{}<redacted>", &url[..start]),
+        (Some(at), None) => format!("{}<redacted>{}", &url[..start], &url[at..]),
+        (None, Some(query)) => format!("{}<redacted>", &url[..query]),
+    })
 }
 
-/// Replace the query and fragment of the first HTTP(S) URL in `text`, up to the
-/// `"` after the URL in an error message of gix.
-fn redact_query(text: &str) -> Option<String> {
-    let url = text.find("https://").or_else(|| text.find("http://"))?;
-    let start = url
-        + text[url..]
-            .find(['?', '#', '"'])
-            .filter(|&i| text.as_bytes()[url + i] != b'"')?
-        + 1;
-    let end = text[start..].find('"').map_or(text.len(), |i| start + i);
-    (start < end).then(|| format!("{}<redacted>{}", &text[..start], &text[end..]))
+/// [`redact_url`] for the url in an error message of gix, up to the `"` after it.
+fn redact_message(message: &str) -> Option<String> {
+    let start = message.find("://")?;
+    let end = message
+        .rfind('"')
+        .filter(|&end| end > start)
+        .unwrap_or(message.len());
+    redact_url(&message[..end]).map(|url| url + &message[end..])
 }
 
 /// Which commit of a remote repository to check out, like the
@@ -948,6 +957,15 @@ mod tests {
             (
                 "https://user:secret@example.com/repo?sig=secret%zz",
                 "https://<redacted>@example.com/repo?<redacted>",
+            ),
+            // An `@` or `"` in the query.
+            (
+                "https://exa mple.com/repo?user=a@b.c&sig=secret",
+                "https://<redacted>",
+            ),
+            (
+                "https://exa mple.com/repo?a=\"&sig=secret",
+                "https://exa mple.com/repo?<redacted>",
             ),
             // The userinfo itself is invalid.
             (
