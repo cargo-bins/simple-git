@@ -12,7 +12,6 @@ license = "Apache-2.0 OR MIT"
 
 [dependencies]
 compact_str = "0.10.0"
-derive_destructure2 = "0.1"
 thiserror = "1.0.52"
 tokio = { version = "1.37.0", features = [
     "rt",
