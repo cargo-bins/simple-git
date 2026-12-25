@@ -62,16 +62,15 @@ pub trait HttpClient: Send + Sync {
     /// The error of either is part of the [`GitError`](crate::GitError), found with
     /// [`downcast_any_ref`](crate::GitError::downcast_any_ref).
     fn send(
-        &self,
+        self: Arc<Self>,
         url: String,
         headers: HeaderMap,
         body: Option<Vec<u8>>,
-    ) -> HttpResponseFuture<'_>;
+    ) -> HttpResponseFuture;
 }
 
 /// The future of [`HttpClient::send`].
-pub type HttpResponseFuture<'a> =
-    Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send + 'a>>;
+pub type HttpResponseFuture = Pin<Box<dyn Future<Output = io::Result<HttpResponse>> + Send>>;
 
 /// A response to [`HttpClient::send`].
 pub struct HttpResponse {
@@ -366,6 +365,7 @@ impl Request {
         let redirect_tx = self.redirect_tx.take();
         let response = self
             .client
+            .clone()
             .send(self.url.clone(), headers, self.body.take())
             .await
             .map_err(hide_kind_from_gix)?;
