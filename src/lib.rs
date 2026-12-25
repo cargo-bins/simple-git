@@ -48,14 +48,19 @@ impl fmt::Debug for GitUrl {
 ///   there, as in `https://<token>@github.com/owner/repo`;
 /// - for any URL with a password.
 ///
+/// Over HTTP(S) its query and fragment are replaced too, as a signed URL
+/// carries its token there.
+///
 /// The login of an SSH URL (`git@github.com:owner/repo`) is kept. Use
 /// [`GitUrl::unredacted`] for the URL to pass on, e.g. to cargo.
 impl fmt::Display for GitUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let url = &self.0;
-        let redact = url.password().is_some()
-            || (url.user().is_some() && matches!(url.scheme, Scheme::Http | Scheme::Https));
-        write_url(url, redact, f)
+        // gix takes `HTTPS` for the name of a helper, but it is logged first.
+        let scheme = url.scheme.as_str();
+        let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        let redact_userinfo = url.password().is_some() || (url.user().is_some() && http);
+        write_url(url, redact_userinfo, http, f)
     }
 }
 
@@ -72,16 +77,22 @@ struct Unredacted<'a>(&'a Url);
 
 impl fmt::Display for Unredacted<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write_url(self.0, false, f)
+        write_url(self.0, false, false, f)
     }
 }
 
 /// Write `url` straight to `f` with gix-url's `write_to`, without cloning
 /// it or serializing it into a buffer first like its `Display` does.
-fn write_url(url: &Url, redact: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn write_url(
+    url: &Url,
+    redact_userinfo: bool,
+    redact_query: bool,
+    f: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
     let mut out = RedactingWriter {
         f,
-        state: if redact {
+        redact_query,
+        state: if redact_userinfo {
             RedactState::Scheme(0)
         } else {
             RedactState::Rest
@@ -97,11 +108,16 @@ enum RedactState {
     /// `@` in them is percent-encoded).
     Userinfo,
     Rest,
+    /// Dropping the query or fragment, after writing `<redacted>` once in
+    /// their place if `false`.
+    Query(bool),
 }
 
-/// Writes a URL to `f`, replacing its user name and password.
+/// Writes a URL to `f`, replacing its user name and password, and its query
+/// and fragment if `redact_query`.
 struct RedactingWriter<'a, 'b> {
     f: &'a mut fmt::Formatter<'b>,
+    redact_query: bool,
     state: RedactState,
 }
 
@@ -155,7 +171,22 @@ impl io::Write for RedactingWriter<'_, '_> {
                     None => buf = &[],
                 },
                 RedactState::Rest => {
-                    self.write_bytes(buf)?;
+                    let query = buf
+                        .iter()
+                        .position(|&b| b == b'?' || b == b'#')
+                        .filter(|_| self.redact_query);
+                    let end = query.map_or(buf.len(), |i| i + 1);
+                    self.write_bytes(&buf[..end])?;
+                    buf = &buf[end..];
+                    if query.is_some() {
+                        self.state = RedactState::Query(false);
+                    }
+                }
+                RedactState::Query(written) => {
+                    if !written {
+                        self.write_bytes(b"<redacted>")?;
+                        self.state = RedactState::Query(true);
+                    }
                     buf = &[];
                 }
             }
@@ -194,7 +225,7 @@ impl FromStr for GitUrl {
 /// or password, with the input's userinfo replaced.
 #[cold]
 fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
-    let input = redact_userinfo(s).unwrap_or_else(|| s.to_owned());
+    let input = redact_url(s).unwrap_or_else(|| s.to_owned());
     gix::error::Message::new(format!(
         "The URL has parts the {scheme} protocol does not use"
     ))
@@ -205,16 +236,16 @@ fn unused_parts_error(s: &str, scheme: &Scheme) -> gix::Error {
 /// gix puts the whole input in its parse error, so a URL with a token or
 /// password would show it in the error message.
 ///
-/// Parse the input again with its userinfo replaced, which gives the same
-/// error without the secret.
+/// Parse the input again with its userinfo and query replaced, which gives the
+/// same error without the secret.
 #[cold]
 fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
-    let Some(redacted) = redact_userinfo(s) else {
+    let Some(redacted) = redact_url(s) else {
         return err;
     };
     match Url::try_from(redacted.as_str()) {
         Err(err) => err,
-        // The userinfo itself was invalid.
+        // The userinfo or query itself was invalid.
         Ok(_) => gix::error::Message::new("URL can not be parsed as valid URL")
             .with_input(redacted)
             .validation_error(),
@@ -222,15 +253,40 @@ fn redact_parse_error(s: &str, err: gix::Error) -> gix::Error {
 }
 
 /// Replace everything before the last `@`, after the `scheme://` if there is
-/// one.
+/// one, and over HTTP(S) the query and fragment.
 ///
 /// gix can split the authority at a raw `/`, `?` or `#` in a password, so this
-/// does not look for the end of the authority. On the error path, redacting
-/// too much is fine.
-fn redact_userinfo(url: &str) -> Option<String> {
-    let at = url.rfind('@')?;
-    let start = url[..at].find("://").map_or(0, |i| i + 3);
-    Some(format!("{}<redacted>{}", &url[..start], &url[at..]))
+/// does not look for the end of the authority: with an `@` after a `?`,
+/// everything is replaced. On the error path, redacting too much is fine.
+fn redact_url(url: &str) -> Option<String> {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let at = url[start..].rfind('@').map(|i| start + i);
+    let query = url[start..]
+        .find(['?', '#'])
+        .map(|i| start + i + 1)
+        .filter(|&i| {
+            let url_start = url[..start].to_ascii_lowercase();
+            i < url.len() && (url_start.ends_with("https://") || url_start.ends_with("http://"))
+        });
+    Some(match (at, query) {
+        (None, None) => return None,
+        (Some(at), Some(query)) if query > at => {
+            format!("{}<redacted>{}<redacted>", &url[..start], &url[at..query])
+        }
+        (Some(_), Some(_)) => format!("{}<redacted>", &url[..start]),
+        (Some(at), None) => format!("{}<redacted>{}", &url[..start], &url[at..]),
+        (None, Some(query)) => format!("{}<redacted>", &url[..query]),
+    })
+}
+
+/// [`redact_url`] for the url in an error message of gix, up to the `"` after it.
+fn redact_message(message: &str) -> Option<String> {
+    let start = message.find("://")?;
+    let end = message
+        .rfind('"')
+        .filter(|&end| end > start)
+        .unwrap_or(message.len());
+    redact_url(&message[..end]).map(|url| url + &message[end..])
 }
 
 /// Which commit of a remote repository to check out, like the
@@ -819,6 +875,25 @@ mod tests {
                 "https://github.com/owner/repo",
                 "https://github.com/owner/repo",
             ),
+            // A signed URL has its token in the query.
+            (
+                "https://example.com/repo?X-Amz-Signature=token",
+                "https://example.com/repo?<redacted>",
+            ),
+            (
+                "https://user:token@example.com/repo#token",
+                "https://<redacted>@example.com/repo#<redacted>",
+            ),
+            ("https://example.com/repo?", "https://example.com/repo?"),
+            (
+                "HTTPS://token@example.com/repo?sig=token",
+                "HTTPS://<redacted>@example.com/repo?<redacted>",
+            ),
+            // Over SSH a `?` is part of the path.
+            (
+                "ssh://git@github.com/owner/repo?.git",
+                "ssh://git@github.com/owner/repo?.git",
+            ),
             // An `@` in the user name is percent-encoded.
             (
                 "https://us%40er:token@example.com/repo.git",
@@ -846,6 +921,17 @@ mod tests {
         }
     }
 
+    /// gix percent-encodes the `"` and writes the query in several pieces.
+    #[test]
+    fn redacted_query_written_in_pieces() {
+        let git_url: GitUrl = "https://example.com/repo?a\"b\"c".parse().unwrap();
+        assert_eq!(git_url.to_string(), "https://example.com/repo?<redacted>");
+        assert_eq!(
+            git_url.unredacted().to_string(),
+            "https://example.com/repo?a%22b%22c"
+        );
+    }
+
     #[test]
     fn parse_error_hides_userinfo() {
         for (url, expected) in [
@@ -869,6 +955,28 @@ mod tests {
             ),
             // SCP-like, with no `scheme://`.
             ("secret@exa mple.com:path", "<redacted>@exa mple.com:path"),
+            // The query of a signed URL.
+            (
+                "https://exa mple.com/repo?sig=secret",
+                "https://exa mple.com/repo?<redacted>",
+            ),
+            (
+                "https://user:secret@example.com/repo?sig=secret%zz",
+                "https://<redacted>@example.com/repo?<redacted>",
+            ),
+            (
+                "HTTPS://exa mple.com/repo?sig=secret",
+                "HTTPS://exa mple.com/repo?<redacted>",
+            ),
+            // An `@` or `"` in the query.
+            (
+                "https://exa mple.com/repo?user=a@b.c&sig=secret",
+                "https://<redacted>",
+            ),
+            (
+                "https://exa mple.com/repo?a=\"&sig=secret",
+                "https://exa mple.com/repo?<redacted>",
+            ),
             // The userinfo itself is invalid.
             (
                 "https://user:sec ret@example.com/repo.git",
