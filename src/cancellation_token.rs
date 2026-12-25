@@ -31,6 +31,12 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
         drop(self.0.polling.write());
     }
 
+    /// Whether it has been cancelled, for blocking work around the git operation
+    /// that should stop too.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Relaxed)
+    }
+
     pub(super) fn get_atomic(&self) -> &AtomicBool {
         &self.0.cancelled
     }
@@ -39,7 +45,7 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
     /// cancelled. [`Self::cancel`] returns after the poll.
     pub(super) fn start_poll(&self) -> Option<RwLockReadGuard<'_, ()>> {
         let guard = self.0.polling.read().ok()?;
-        (!self.0.cancelled.load(Relaxed)).then_some(guard)
+        (!self.is_cancelled()).then_some(guard)
     }
 }
 
