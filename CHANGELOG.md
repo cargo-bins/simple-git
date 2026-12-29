@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6](https://github.com/cargo-bins/simple-git/compare/v0.3.5...v0.3.6) - 2026-12-29
+
+### Fixed
+
+- keep the query of an HTTP(S) URL out of logs and errors ([#203](https://github.com/cargo-bins/simple-git/pull/203))
+
+### Other
+
+- *(deps)* Bump taiki-e/install-action from 2.90.16 to 2.91.8 ([#204](https://github.com/cargo-bins/simple-git/pull/204))
+
 ## [0.3.5](https://github.com/cargo-bins/simple-git/compare/v0.3.4...v0.3.5) - 2026-12-25
 
 ### Added
