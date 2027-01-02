@@ -6,6 +6,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/cargo-bins/simple-git/compare/v0.3.6...v0.4.0) - 2027-01-02
+
+### Fixed
+
+- upgrade gix to 0.92 ([#211](https://github.com/cargo-bins/simple-git/pull/211))
+
 ## [0.3.6](https://github.com/cargo-bins/simple-git/compare/v0.3.5...v0.3.6) - 2026-12-29
 
 ### Fixed
