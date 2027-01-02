@@ -1,6 +1,7 @@
 use std::{fs, path::Path, process::Command, thread};
 
-use simple_git::{GitCancellationToken, GitReference, GitUrl, Repository};
+use simple_git::{GitReference, GitUrl, Repository};
+use tokio_util::sync::CancellationToken;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -197,7 +198,7 @@ fn cancelled_checkout_is_an_error() {
     git(upstream.path(), &["commit", "-q", "-m", "files"]);
 
     let dir = tempfile::tempdir().unwrap();
-    let token = GitCancellationToken::default();
+    let token = CancellationToken::new();
     let result = thread::scope(|scope| {
         scope.spawn(|| {
             while !dir.path().join("0").exists() && !token.is_cancelled() {
@@ -206,8 +207,11 @@ fn cancelled_checkout_is_an_error() {
             token.cancel();
         });
         let url = format!("file://{}", upstream.path().display());
-        let result =
-            Repository::shallow_clone(url.parse().unwrap(), dir.path(), Some(token.clone()));
+        let result = Repository::shallow_clone(
+            url.parse().unwrap(),
+            dir.path(),
+            Some(token.child_token().into()),
+        );
         token.cancel();
         result
     });

@@ -2,9 +2,9 @@ use std::{
     any::Any,
     future::Future,
     io::{self, BufReader, Cursor, Read, Write},
-    mem,
+    mem::{self, DropGuard},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
 };
 
@@ -33,7 +33,7 @@ use tokio::{
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::{GitCancellationToken, GitUrl};
+use crate::GitUrl;
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
@@ -289,7 +289,8 @@ impl Read for Reader {
 /// The body of a response, until the runtime shuts down.
 struct Body {
     inner: HttpBody,
-    cancellation_token: GitCancellationToken,
+    /// Whether the task of the request is gone. Locked while `inner` is polled.
+    cancelled: Arc<RwLock<bool>>,
     /// Wakes the thread that reads when the task of the request is dropped.
     task: oneshot::Receiver<!>,
 }
@@ -301,10 +302,11 @@ impl AsyncRead for Body {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        let Some(_guard) = this.cancellation_token.start_poll() else {
+        let is_cancelled = this.cancelled.read().unwrap();
+        if *is_cancelled {
             return Poll::Ready(Err(cancelled()));
-        };
-        // Only to be woken: it is pending until the token is cancelled.
+        }
+        // Only to be woken: it is pending until `cancelled` is set.
         let _ = Pin::new(&mut this.task).poll(cx);
         this.inner
             .as_mut()
@@ -345,11 +347,14 @@ impl Request {
                 // A runtime drops its tasks, and so cancels this, before it stops
                 // its timers. They panic when polled after that, e.g. the one for
                 // the read timeout of reqwest.
-                let cancellation_token = GitCancellationToken::default();
-                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let is_cancelled = Arc::<RwLock<bool>>::default();
+                let _cancel_on_drop = DropGuard::new(is_cancelled.clone(), |is_cancelled| {
+                    // This waits for a poll that is running.
+                    *is_cancelled.write().unwrap() = true;
+                });
                 let body = SyncIoBridge::new(Body {
                     inner: response.body,
-                    cancellation_token,
+                    cancelled: is_cancelled,
                     task,
                 });
                 let _ = self.body_tx.send(Ok(Box::new(body)));

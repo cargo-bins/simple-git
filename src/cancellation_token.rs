@@ -1,21 +1,14 @@
-use std::{
-    mem::DropGuard,
-    sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
-        Arc, RwLock, RwLockReadGuard,
-    },
-};
+use std::mem::DropGuard;
+
+use tokio_util::sync::CancellationToken;
 
 /// Token that can be used to cancel git operation.
+///
+/// It is a [`CancellationToken`] of tokio-util: a clone of one, or a
+/// [child](CancellationToken::child_token), can be turned into it, so that the
+/// git operation is cancelled together with other work.
 #[derive(Clone, Debug, Default)]
-pub struct GitCancellationToken(Arc<Inner>);
-
-#[derive(Debug, Default)]
-struct Inner {
-    cancelled: AtomicBool,
-    /// Held while the body of a response is polled.
-    polling: RwLock<()>,
-}
+pub struct GitCancellationToken(CancellationToken);
 
 impl GitCancellationToken {
     /// Create a guard that cancel the git operation on drop.
@@ -27,22 +20,30 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
 
     /// Cancel the git operation.
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Relaxed);
-        // Wait for a poll that began before that.
-        drop(self.0.polling.write());
+        self.0.cancel();
     }
 
     /// Whether it has been cancelled, for blocking work around the git operation
     /// that should stop too.
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Relaxed)
+        self.0.is_cancelled()
     }
 
-    /// Hold the guard while polling, or stop if there is none, then it is
-    /// cancelled. [`Self::cancel`] returns after the poll.
-    pub(super) fn start_poll(&self) -> Option<RwLockReadGuard<'_, ()>> {
-        let guard = self.0.polling.read().ok()?;
-        (!self.is_cancelled()).then_some(guard)
+    /// What gix asks whether to stop.
+    pub(super) fn should_interrupt(self) -> impl Fn() -> bool + Sync {
+        move || self.is_cancelled()
+    }
+}
+
+impl From<CancellationToken> for GitCancellationToken {
+    fn from(token: CancellationToken) -> Self {
+        Self(token)
+    }
+}
+
+impl From<GitCancellationToken> for CancellationToken {
+    fn from(token: GitCancellationToken) -> Self {
+        token.0
     }
 }
 

@@ -516,13 +516,13 @@ impl Repository {
     ) -> Result<Self, GitError> {
         debug!("Shallow cloning {url} to {}", path.display());
 
-        let cancellation_token = cancellation_token.unwrap_or_default();
         Ok(Self::new(
             Self::prepare_fetch(url, path, create::Kind::Bare)
                 .map_err(GitError::new)?
-                .fetch_only(&mut TracingProgress::new("Cloning bare"), &|| {
-                    cancellation_token.is_cancelled()
-                })
+                .fetch_only(
+                    &mut TracingProgress::new("Cloning bare"),
+                    &cancellation_token.unwrap_or_default().should_interrupt(),
+                )
                 .map_err(GitError::new)?
                 .0,
         ))
@@ -630,10 +630,13 @@ impl Repository {
             path.display()
         );
 
-        let cancellation_token = cancellation_token.unwrap_or_default();
-        inner(url, path, Fetch::new(reference), http_client, &|| {
-            cancellation_token.is_cancelled()
-        })
+        inner(
+            url,
+            path,
+            Fetch::new(reference),
+            http_client,
+            &cancellation_token.unwrap_or_default().should_interrupt(),
+        )
         .map(Self::new)
         .map_err(GitError::new)
     }
@@ -764,8 +767,13 @@ impl Repository {
 
         debug!("Fetching HEAD of {url} (shallow: {shallow})");
 
-        let cancellation_token = cancellation_token.unwrap_or_default();
-        inner(self, url.0, shallow, &|| cancellation_token.is_cancelled()).map_err(GitError::new)
+        inner(
+            self,
+            url.0,
+            shallow,
+            &cancellation_token.unwrap_or_default().should_interrupt(),
+        )
+        .map_err(GitError::new)
     }
 
     /// The refspec [`Repository::fetch_head`] fetches, the same as cargo's.
