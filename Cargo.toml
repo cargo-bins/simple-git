@@ -36,6 +36,8 @@ features = [
 ]
 
 [features]
+default = ["zlib-sirocco"]
+
 rustls = ["gix/blocking-http-transport-reqwest-rust-tls"]
 native-tls = ["gix/blocking-http-transport-reqwest-native-tls"]
 
