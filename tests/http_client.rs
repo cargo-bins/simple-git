@@ -47,11 +47,11 @@ struct Server {
 
 impl HttpClient for Server {
     fn send(
-        &self,
+        self: Arc<Self>,
         url: String,
         headers: HeaderMap,
         body: Option<Vec<u8>>,
-    ) -> HttpResponseFuture<'_> {
+    ) -> HttpResponseFuture {
         Box::pin(future::ready(self.answer(url, headers, body)))
     }
 }
@@ -411,7 +411,7 @@ impl Fails {
 }
 
 impl HttpClient for Fails {
-    fn send(&self, url: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
+    fn send(self: Arc<Self>, url: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture {
         Box::pin(async move {
             if self.send {
                 return Err(self.error());
@@ -469,7 +469,12 @@ fn reports_a_panic_of_the_client() {
     let _guard = RUNTIME.enter();
     struct Panics;
     impl HttpClient for Panics {
-        fn send(&self, _: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
+        fn send(
+            self: Arc<Self>,
+            _: String,
+            _: HeaderMap,
+            _: Option<Vec<u8>>,
+        ) -> HttpResponseFuture {
             Box::pin(async { panic!("expected by this test") })
         }
     }
@@ -496,7 +501,12 @@ fn stops_when_the_runtime_shuts_down() {
         tx: mpsc::Sender<()>,
     }
     impl HttpClient for Hangs {
-        fn send(&self, url: String, _: HeaderMap, _: Option<Vec<u8>>) -> HttpResponseFuture<'_> {
+        fn send(
+            self: Arc<Self>,
+            url: String,
+            _: HeaderMap,
+            _: Option<Vec<u8>>,
+        ) -> HttpResponseFuture {
             let tx = self.tx.clone();
             Box::pin(async move {
                 if self.send {
