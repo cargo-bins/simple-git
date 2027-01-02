@@ -613,7 +613,12 @@ impl Repository {
                 )?;
             }
 
-            Ok(checkout.main_worktree(&mut progress, should_interrupt)?.0)
+            let repo = checkout.main_worktree(&mut progress, should_interrupt)?.0;
+            // gix returns what it has checked out so far when interrupted.
+            if should_interrupt() {
+                return Err(gix::error::message("The checkout was cancelled").cancelled_error());
+            }
+            Ok(repo)
         }
 
         debug!(

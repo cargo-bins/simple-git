@@ -37,8 +37,11 @@ use crate::{GitCancellationToken, GitUrl};
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
-/// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
-/// the proxy, is up to the client.
+/// Of git's `http.*` config only `http.extraHeader` and `http.<url>.extraHeader`
+/// are used, all else, e.g. the proxy, is up to the client.
+///
+/// The client must not add credentials of its own, e.g. as default headers:
+/// after a redirect to another host, the next requests go there directly.
 pub trait HttpClient: Send + Sync {
     /// Send a POST of `body`, or a GET without one, and wait for the headers of
     /// the response.
@@ -48,8 +51,8 @@ pub trait HttpClient: Send + Sync {
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
     /// sending `headers` to another host, at least not `Authorization`. A
-    /// redirect of a POST, to HTTP, or to another host if there is a
-    /// `http.extraHeader`, is refused afterwards, so no other request goes
+    /// redirect of a POST, to HTTP, or to another host if there is an
+    /// `http.extraHeader` for `url`, is refused afterwards, so no other request goes
     /// there, but this one already did.
     ///
     /// `headers` are marked sensitive, since any of them may have credentials,

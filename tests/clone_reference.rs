@@ -1,6 +1,6 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, thread};
 
-use simple_git::{GitReference, GitUrl, Repository};
+use simple_git::{GitCancellationToken, GitReference, GitUrl, Repository};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -181,4 +181,39 @@ fn rev_resolved_locally() {
 
     let err = clone(&upstream, rev("nope")).unwrap_err();
     assert!(err.contains("nope"), "{err}");
+}
+
+/// gix stops the checkout, but returns the clone as if it was done.
+#[test]
+fn cancelled_checkout_is_an_error() {
+    const FILES: usize = 20_000;
+
+    let upstream = tempfile::tempdir().unwrap();
+    git(upstream.path(), &["init", "-q"]);
+    for i in 0..FILES {
+        fs::write(upstream.path().join(i.to_string()), "").unwrap();
+    }
+    git(upstream.path(), &["add", "."]);
+    git(upstream.path(), &["commit", "-q", "-m", "files"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let token = GitCancellationToken::default();
+    let result = thread::scope(|scope| {
+        let first = dir.path().join("0");
+        let guard = token.clone();
+        scope.spawn(move || {
+            while !first.exists() && !guard.is_cancelled() {
+                thread::yield_now();
+            }
+            guard.cancel();
+        });
+        let url = format!("file://{}", upstream.path().display());
+        let result =
+            Repository::shallow_clone(url.parse().unwrap(), dir.path(), Some(token.clone()));
+        token.cancel();
+        result
+    });
+    // Without `.git`. All of them if it was cancelled too late.
+    let files = fs::read_dir(dir.path()).unwrap().count() - 1;
+    assert!(result.is_err() || files == FILES, "{files}");
 }
