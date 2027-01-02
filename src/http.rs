@@ -2,9 +2,9 @@ use std::{
     any::Any,
     future::Future,
     io::{self, BufReader, Cursor, Read, Write},
-    mem,
+    mem::{self, DropGuard},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock},
     task::{Context, Poll},
 };
 
@@ -33,12 +33,15 @@ use tokio::{
 use tokio_util::io::SyncIoBridge;
 use tracing::Instrument;
 
-use crate::{GitCancellationToken, GitUrl};
+use crate::GitUrl;
 
 /// Sends the requests of an HTTP(S) remote, instead of the client gix makes.
 ///
-/// Of git's `http.*` config only `http.extraHeader` is used, all else, e.g.
-/// the proxy, is up to the client.
+/// Of git's `http.*` config only `http.extraHeader` and `http.<url>.extraHeader`
+/// are used, all else, e.g. the proxy, is up to the client.
+///
+/// The client must not add credentials of its own, e.g. as default headers:
+/// after a redirect to another host, the next requests go there directly.
 pub trait HttpClient: Send + Sync {
     /// Send a POST of `body`, or a GET without one, and wait for the headers of
     /// the response.
@@ -48,9 +51,9 @@ pub trait HttpClient: Send + Sync {
     ///
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
     /// sending `headers` to another host, at least not `Authorization`. A
-    /// redirect of a POST, to HTTP, or to another host if there is a
-    /// `http.extraHeader`, is refused afterwards, so no other request goes
-    /// there, but this one already did.
+    /// redirect of a POST, to HTTP, or to another host if there is an
+    /// `http.extraHeader` for `url`, is refused afterwards, so no other request
+    /// goes there, but this one already did.
     ///
     /// `headers` are marked sensitive, since any of them may have credentials,
     /// while `url` only does if a redirect put them in the query.
@@ -286,7 +289,8 @@ impl Read for Reader {
 /// The body of a response, until the runtime shuts down.
 struct Body {
     inner: HttpBody,
-    cancellation_token: GitCancellationToken,
+    /// Whether the task of the request is gone. Locked while `inner` is polled.
+    cancelled: Arc<RwLock<bool>>,
     /// Wakes the thread that reads when the task of the request is dropped.
     task: oneshot::Receiver<!>,
 }
@@ -298,10 +302,11 @@ impl AsyncRead for Body {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        let Some(_guard) = this.cancellation_token.start_poll() else {
+        let is_cancelled = this.cancelled.read().unwrap();
+        if *is_cancelled {
             return Poll::Ready(Err(cancelled()));
-        };
-        // Only to be woken: it is pending until the token is cancelled.
+        }
+        // Only to be woken: it is pending until `cancelled` is set.
         let _ = Pin::new(&mut this.task).poll(cx);
         this.inner
             .as_mut()
@@ -342,11 +347,14 @@ impl Request {
                 // A runtime drops its tasks, and so cancels this, before it stops
                 // its timers. They panic when polled after that, e.g. the one for
                 // the read timeout of reqwest.
-                let cancellation_token = GitCancellationToken::default();
-                let _cancel_on_drop = cancellation_token.clone().cancel_on_drop();
+                let is_cancelled = Arc::<RwLock<bool>>::default();
+                let _cancel_on_drop = DropGuard::new(is_cancelled.clone(), |is_cancelled| {
+                    // This waits for a poll that is running.
+                    *is_cancelled.write().unwrap() = true;
+                });
                 let body = SyncIoBridge::new(Body {
                     inner: response.body,
-                    cancellation_token,
+                    cancelled: is_cancelled,
                     task,
                 });
                 let _ = self.body_tx.send(Ok(Box::new(body)));

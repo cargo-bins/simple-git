@@ -1,6 +1,7 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command, thread};
 
 use simple_git::{GitReference, GitUrl, Repository};
+use tokio_util::sync::CancellationToken;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
@@ -181,4 +182,45 @@ fn rev_resolved_locally() {
 
     let err = clone(&upstream, rev("nope")).unwrap_err();
     assert!(err.contains("nope"), "{err}");
+}
+
+/// gix stops the checkout, but returns the clone as if it was done.
+#[test]
+fn cancelled_checkout_is_an_error() {
+    const FILES: usize = 20_000;
+
+    let upstream = tempfile::tempdir().unwrap();
+    git(upstream.path(), &["init", "-q"]);
+    for i in 0..FILES {
+        fs::write(upstream.path().join(i.to_string()), "").unwrap();
+    }
+    git(upstream.path(), &["add", "."]);
+    git(upstream.path(), &["commit", "-q", "-m", "files"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !dir.path().join("0").exists() && !token.is_cancelled() {
+                thread::yield_now();
+            }
+            token.cancel();
+        });
+        let url = format!("file://{}", upstream.path().display());
+        let result = Repository::shallow_clone(
+            url.parse().unwrap(),
+            dir.path(),
+            Some(token.child_token().into()),
+        );
+        token.cancel();
+        result
+    });
+    match result {
+        // Cancelled too late. All of them, and `.git`.
+        Ok(_) => assert_eq!(fs::read_dir(dir.path()).unwrap().count(), FILES + 1),
+        Err(err) => {
+            assert_eq!(err.to_string(), "The checkout was cancelled");
+            assert!(!dir.path().exists());
+        }
+    }
 }

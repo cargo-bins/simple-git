@@ -195,6 +195,10 @@ fn keeps_extra_headers_of_the_git_config() {
     let dir = tempfile::tempdir().unwrap();
     Repository::init(dir.path()).unwrap();
     git(dir.path(), &["config", "http.extraHeader", "X-Test: 1"]);
+    for (url, header) in [(URL, "X-Url: 1"), ("https://other.invalid", "X-Other: 1")] {
+        let key = format!("http.{url}.extraHeader");
+        git(dir.path(), &["config", &key, header]);
+    }
     Repository::builder()
         .http_client(server.clone())
         .open(dir.path())
@@ -203,6 +207,8 @@ fn keeps_extra_headers_of_the_git_config() {
         .unwrap();
     for (_, headers) in &*server.requests.lock().unwrap() {
         assert_eq!(headers["x-test"], "1");
+        assert_eq!(headers["x-url"], "1");
+        assert!(!headers.contains_key("x-other"));
     }
 }
 
@@ -339,17 +345,19 @@ fn refuses_a_redirect_of_a_later_request() {
 #[test]
 fn does_not_send_extra_headers_to_another_host() {
     let _guard = RUNTIME.enter();
-    for (redirect, requests) in [
-        ("https://moved.invalid/new", 1),
-        ("https://git.invalid/new", 3),
+    for (key, redirect, requests) in [
+        ("http.extraHeader", "https://moved.invalid/new", 1),
+        ("http.extraHeader", "https://git.invalid/new", 3),
+        (
+            "http.https://git.invalid.extraHeader",
+            "https://moved.invalid/new",
+            1,
+        ),
     ] {
         let (_upstream, server) = server(Some(redirect));
         let dir = tempfile::tempdir().unwrap();
         Repository::init(dir.path()).unwrap();
-        git(
-            dir.path(),
-            &["config", "http.extraHeader", "Authorization: Bearer token"],
-        );
+        git(dir.path(), &["config", key, "Authorization: Bearer token"]);
         let result = Repository::builder()
             .http_client(server.clone())
             .open(dir.path())

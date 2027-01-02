@@ -1,11 +1,11 @@
 use std::{
     borrow::Cow,
     fmt::{self, Write as _},
-    io, mem,
+    fs, io, mem,
     num::NonZeroU32,
     path::Path,
     str::FromStr,
-    sync::{atomic::AtomicBool, Arc},
+    sync::Arc,
 };
 
 use gix::{
@@ -490,7 +490,7 @@ impl Repository {
         kind: create::Kind,
     ) -> Result<clone::PrepareFetch, gix::Error> {
         Ok(clone::PrepareFetch::new(
-            url.0,
+            url.0.to_bstring(),
             path,
             kind,
             create::Options {
@@ -521,10 +521,7 @@ impl Repository {
                 .map_err(GitError::new)?
                 .fetch_only(
                     &mut TracingProgress::new("Cloning bare"),
-                    cancellation_token
-                        .as_ref()
-                        .map(GitCancellationToken::get_atomic)
-                        .unwrap_or(&AtomicBool::new(false)),
+                    &cancellation_token.unwrap_or_default().should_interrupt(),
                 )
                 .map_err(GitError::new)?
                 .0,
@@ -579,7 +576,7 @@ impl Repository {
             path: &Path,
             fetch: Fetch<'_>,
             http_client: Option<Arc<dyn HttpClient>>,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<gix::Repository, gix::Error> {
             let mut progress = TracingProgress::new("Cloning with worktree");
 
@@ -616,7 +613,15 @@ impl Repository {
                 )?;
             }
 
-            Ok(checkout.main_worktree(&mut progress, should_interrupt)?.0)
+            let repo = checkout.main_worktree(&mut progress, should_interrupt)?.0;
+            // gix returns what it has checked out so far when interrupted.
+            if should_interrupt() {
+                drop(repo);
+                // All of it is ours, as `prepare_fetch` needs `path` to be empty.
+                fs::remove_dir_all(path).ok();
+                return Err(gix::error::message("The checkout was cancelled").cancelled_error());
+            }
+            Ok(repo)
         }
 
         debug!(
@@ -625,17 +630,12 @@ impl Repository {
             path.display()
         );
 
-        let should_interrupt = match &cancellation_token {
-            Some(token) => token.get_atomic(),
-            None => &AtomicBool::new(false),
-        };
-
         inner(
             url,
             path,
             Fetch::new(reference),
             http_client,
-            should_interrupt,
+            &cancellation_token.unwrap_or_default().should_interrupt(),
         )
         .map(Self::new)
         .map_err(GitError::new)
@@ -710,7 +710,7 @@ impl Repository {
             this: &Repository,
             url: Url,
             shallow: bool,
-            should_interrupt: &AtomicBool,
+            should_interrupt: &(dyn Fn() -> bool + Sync),
         ) -> Result<bool, gix::Error> {
             let mut repo = this.repo.to_thread_local();
             // Like cargo: no reflog for the ref update, which would need a
@@ -725,7 +725,7 @@ impl Repository {
             // An anonymous remote, as cargo's index clones have no `origin`
             // configured, and cargo fetches from the URL the same way.
             let prepare = repo
-                .remote_at(url)?
+                .remote_at(url.to_bstring())?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
                 .with_fetch_tags(remote::fetch::Tags::None)
                 .connect(remote::Direction::Fetch)?
@@ -771,10 +771,7 @@ impl Repository {
             self,
             url.0,
             shallow,
-            cancellation_token
-                .as_ref()
-                .map(GitCancellationToken::get_atomic)
-                .unwrap_or(&AtomicBool::new(false)),
+            &cancellation_token.unwrap_or_default().should_interrupt(),
         )
         .map_err(GitError::new)
     }
