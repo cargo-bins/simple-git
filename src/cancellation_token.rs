@@ -38,10 +38,6 @@ otherwise it is equivalent to `GitCancellationToken::cancel()`"]
         self.0.cancelled.load(Relaxed)
     }
 
-    pub(super) fn get_atomic(&self) -> &AtomicBool {
-        &self.0.cancelled
-    }
-
     /// Hold the guard while polling, or stop if there is none, then it is
     /// cancelled. [`Self::cancel`] returns after the poll.
     pub(super) fn start_poll(&self) -> Option<RwLockReadGuard<'_, ()>> {
