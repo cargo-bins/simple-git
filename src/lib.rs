@@ -413,6 +413,8 @@ impl RepositoryBuilder {
 
     /// Cancel [`RepositoryBuilder::shallow_clone_reference`] with `token`.
     ///
+    /// If it is cancelled during the checkout, the partial clone is left behind.
+    ///
     /// [`Repository::fetch_head`] takes its own.
     pub fn cancellation_token(self, token: GitCancellationToken) -> Self {
         Self {

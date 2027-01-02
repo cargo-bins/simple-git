@@ -52,8 +52,8 @@ pub trait HttpClient: Send + Sync {
     /// Redirects are to be followed, except from HTTPS to HTTP, and without
     /// sending `headers` to another host, at least not `Authorization`. A
     /// redirect of a POST, to HTTP, or to another host if there is an
-    /// `http.extraHeader` for `url`, is refused afterwards, so no other request goes
-    /// there, but this one already did.
+    /// `http.extraHeader` for `url`, is refused afterwards, so no other request
+    /// goes there, but this one already did.
     ///
     /// `headers` are marked sensitive, since any of them may have credentials,
     /// while `url` only does if a redirect put them in the query.

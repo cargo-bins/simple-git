@@ -199,13 +199,11 @@ fn cancelled_checkout_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let token = GitCancellationToken::default();
     let result = thread::scope(|scope| {
-        let first = dir.path().join("0");
-        let guard = token.clone();
-        scope.spawn(move || {
-            while !first.exists() && !guard.is_cancelled() {
+        scope.spawn(|| {
+            while !dir.path().join("0").exists() && !token.is_cancelled() {
                 thread::yield_now();
             }
-            guard.cancel();
+            token.cancel();
         });
         let url = format!("file://{}", upstream.path().display());
         let result =
@@ -215,5 +213,8 @@ fn cancelled_checkout_is_an_error() {
     });
     // Without `.git`. All of them if it was cancelled too late.
     let files = fs::read_dir(dir.path()).unwrap().count() - 1;
-    assert!(result.is_err() || files == FILES, "{files}");
+    match result {
+        Ok(_) => assert_eq!(files, FILES),
+        Err(err) => assert_eq!(err.to_string(), "The checkout was cancelled"),
+    }
 }
