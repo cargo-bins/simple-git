@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     fmt::{self, Write as _},
-    io, mem,
+    fs, io, mem,
     num::NonZeroU32,
     path::Path,
     str::FromStr,
@@ -413,8 +413,6 @@ impl RepositoryBuilder {
 
     /// Cancel [`RepositoryBuilder::shallow_clone_reference`] with `token`.
     ///
-    /// If it is cancelled during the checkout, the partial clone is left behind.
-    ///
     /// [`Repository::fetch_head`] takes its own.
     pub fn cancellation_token(self, token: GitCancellationToken) -> Self {
         Self {
@@ -618,6 +616,9 @@ impl Repository {
             let repo = checkout.main_worktree(&mut progress, should_interrupt)?.0;
             // gix returns what it has checked out so far when interrupted.
             if should_interrupt() {
+                drop(repo);
+                // All of it is ours, as `prepare_fetch` needs `path` to be empty.
+                fs::remove_dir_all(path).ok();
                 return Err(gix::error::message("The checkout was cancelled").cancelled_error());
             }
             Ok(repo)

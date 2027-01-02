@@ -211,10 +211,12 @@ fn cancelled_checkout_is_an_error() {
         token.cancel();
         result
     });
-    // Without `.git`. All of them if it was cancelled too late.
-    let files = fs::read_dir(dir.path()).unwrap().count() - 1;
     match result {
-        Ok(_) => assert_eq!(files, FILES),
-        Err(err) => assert_eq!(err.to_string(), "The checkout was cancelled"),
+        // Cancelled too late. All of them, and `.git`.
+        Ok(_) => assert_eq!(fs::read_dir(dir.path()).unwrap().count(), FILES + 1),
+        Err(err) => {
+            assert_eq!(err.to_string(), "The checkout was cancelled");
+            assert!(!dir.path().exists());
+        }
     }
 }
