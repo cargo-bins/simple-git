@@ -6,7 +6,8 @@ use tokio_util::sync::CancellationToken;
 ///
 /// It is a [`CancellationToken`] of tokio-util: a clone of one, or a
 /// [child](CancellationToken::child_token), can be turned into it, so that the
-/// git operation is cancelled together with other work.
+/// git operation is cancelled together with other work. Cancelling this also
+/// cancels every clone of it, so use a child to cancel only the git operation.
 #[derive(Clone, Debug, Default)]
 pub struct GitCancellationToken(CancellationToken);
 
