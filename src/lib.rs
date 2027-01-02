@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     fmt::{self, Write as _},
-    fs, io, mem,
+    io, mem,
     num::NonZeroU32,
     path::Path,
     str::FromStr,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use gix::{
-    clone, create,
+    create,
     open::{self, Permissions},
     remote,
     url::Scheme,
@@ -17,8 +17,8 @@ use gix::{
 };
 use tracing::debug;
 
+mod clone;
 mod http;
-use http::ConnectionExt;
 pub use http::{HttpBody, HttpClient, HttpResponse, HttpResponseFuture};
 
 mod progress_tracing;
@@ -484,26 +484,6 @@ impl Repository {
         RepositoryBuilder::default()
     }
 
-    fn prepare_fetch(
-        url: GitUrl,
-        path: &Path,
-        kind: create::Kind,
-    ) -> Result<clone::PrepareFetch, gix::Error> {
-        Ok(clone::PrepareFetch::new(
-            url.0.to_bstring(),
-            path,
-            kind,
-            create::Options {
-                destination_must_be_empty: Some(true),
-                ..Default::default()
-            },
-            open::Options::default().permissions(Permissions::all()),
-        )?
-        .with_shallow(remote::fetch::Shallow::DepthAtRemote(
-            NonZeroU32::new(1).unwrap(),
-        )))
-    }
-
     /// WARNING: This is a blocking operation, if you want to use it in
     /// async context then you must wrap the call in [`tokio::task::spawn_blocking`].
     ///
@@ -516,16 +496,17 @@ impl Repository {
     ) -> Result<Self, GitError> {
         debug!("Shallow cloning {url} to {}", path.display());
 
-        Ok(Self::new(
-            Self::prepare_fetch(url, path, create::Kind::Bare)
-                .map_err(GitError::new)?
-                .fetch_only(
-                    &mut TracingProgress::new("Cloning bare"),
-                    &cancellation_token.unwrap_or_default().should_interrupt(),
-                )
-                .map_err(GitError::new)?
-                .0,
-        ))
+        clone::clone(
+            &url.0,
+            path,
+            create::Kind::Bare,
+            &Fetch::DefaultBranch,
+            None,
+            &cancellation_token.unwrap_or_default().should_interrupt(),
+            &mut TracingProgress::new("Cloning bare"),
+        )
+        .map(Self::new)
+        .map_err(GitError::new)
     }
 
     /// WARNING: This is a blocking operation, if you want to use it in
@@ -571,71 +552,20 @@ impl Repository {
         http_client: Option<Arc<dyn HttpClient>>,
         cancellation_token: Option<GitCancellationToken>,
     ) -> Result<Self, GitError> {
-        fn inner(
-            url: GitUrl,
-            path: &Path,
-            fetch: Fetch<'_>,
-            http_client: Option<Arc<dyn HttpClient>>,
-            should_interrupt: &(dyn Fn() -> bool + Sync),
-        ) -> Result<gix::Repository, gix::Error> {
-            let mut progress = TracingProgress::new("Cloning with worktree");
-
-            let mut prepare = Repository::prepare_fetch(url, path, create::Kind::WithWorktree)?;
-            if let Some(client) = http_client {
-                prepare = prepare.configure_connection(move |connection| {
-                    connection.set_http_client(client.clone())
-                });
-            }
-            match &fetch {
-                Fetch::DefaultBranch => {}
-                Fetch::Revision(revision) => {
-                    prepare = prepare.with_revision(Some(&**revision))?;
-                }
-                Fetch::Everything(_) => {
-                    prepare = prepare.with_shallow(remote::fetch::Shallow::NoChange);
-                }
-            }
-
-            let mut checkout = prepare
-                .fetch_then_checkout(&mut progress, should_interrupt)?
-                .0;
-
-            if let Fetch::Everything(rev) = &fetch {
-                let repo = checkout.repo();
-                let commit = resolve_rev(repo, rev)?;
-                // Without dereferencing, so `HEAD` becomes detached instead of
-                // moving the branch it points to.
-                repo.reference(
-                    "HEAD",
-                    commit,
-                    gix::refs::transaction::PreviousValue::Any,
-                    format!("checkout: moving to {rev}"),
-                )?;
-            }
-
-            let repo = checkout.main_worktree(&mut progress, should_interrupt)?.0;
-            // gix returns what it has checked out so far when interrupted.
-            if should_interrupt() {
-                drop(repo);
-                // All of it is ours, as `prepare_fetch` needs `path` to be empty.
-                fs::remove_dir_all(path).ok();
-                return Err(gix::error::message("The checkout was cancelled").cancelled_error());
-            }
-            Ok(repo)
-        }
-
         debug!(
             "Shallow cloning {} at {reference} to {} with worktree",
             url,
             path.display()
         );
 
-        inner(
-            url,
+        clone::clone(
+            &url.0,
             path,
-            Fetch::new(reference),
+            create::Kind::WithWorktree,
+            &Fetch::new(reference),
             http_client,
             &cancellation_token.unwrap_or_default().should_interrupt(),
+            &mut TracingProgress::new("Cloning with worktree"),
         )
         .map(Self::new)
         .map_err(GitError::new)
@@ -724,12 +654,11 @@ impl Repository {
 
             // An anonymous remote, as cargo's index clones have no `origin`
             // configured, and cargo fetches from the URL the same way.
-            let prepare = repo
+            let remote = repo
                 .remote_at(url.to_bstring())?
                 .with_refspecs(Some(Repository::FETCH_REFSPEC), remote::Direction::Fetch)?
-                .with_fetch_tags(remote::fetch::Tags::None)
-                .connect(remote::Direction::Fetch)?
-                .with_http_client(this.http_client.clone())?
+                .with_fetch_tags(remote::fetch::Tags::None);
+            let prepare = http::connect(&remote, this.http_client.clone())?
                 .prepare_fetch(&mut progress, Default::default())?;
 
             // A shallow fetch always negotiates and receives a pack, even

@@ -9,7 +9,9 @@ use std::{
 };
 
 use gix::{
-    bstr::ByteSlice,
+    bstr::{BStr, ByteSlice},
+    config::{self, section::is_trusted},
+    error::ResultExt,
     protocol::transport::client::{
         blocking_io::{
             http::{self as gix_http, GetResponse, Http, PostBodyDataKind, PostResponse},
@@ -18,8 +20,8 @@ use gix::{
         AuthenticationRequired, Credentials, TransportWithoutIO,
     },
     remote::{Connection, Direction},
-    url::Scheme,
-    Url,
+    url::{matching, Scheme},
+    Remote, Url,
 };
 use http::{
     header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE},
@@ -88,51 +90,78 @@ pub struct HttpResponse {
 /// The body of a response.
 pub type HttpBody = Pin<Box<dyn AsyncRead + Send>>;
 
-pub(crate) trait ConnectionExt: Sized {
-    /// Fetch with `client`, if the remote is an HTTP(S) one.
-    fn set_http_client(&mut self, client: Arc<dyn HttpClient>) -> Result<(), gix::Error>;
-
-    /// [`Self::set_http_client`], if there is one.
-    fn with_http_client(mut self, client: Option<Arc<dyn HttpClient>>) -> Result<Self, gix::Error> {
-        if let Some(client) = client {
-            self.set_http_client(client)?;
-        }
-        Ok(self)
+/// Connect to `remote`, with `client` if there is one and it is an HTTP(S) one.
+pub(crate) fn connect<'a, 'repo>(
+    remote: &'a Remote<'repo>,
+    client: Option<Arc<dyn HttpClient>>,
+) -> Result<Connection<'a, 'static, 'repo, Box<dyn Transport + Send>>, gix::Error> {
+    let Some(client) = client else {
+        return remote.connect(Direction::Fetch);
+    };
+    let (mut url, version) = remote.sanitized_url_and_version(Direction::Fetch)?;
+    if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
+        return remote.connect(Direction::Fetch);
     }
+
+    // Sent in a header, so that no url of a request has them, which could end
+    // up in an error or a log.
+    let password = url.set_password(None).unwrap_or_default();
+    let credentials = url
+        .set_user(None)
+        .map(|username| Credentials::UsernamePassword {
+            username,
+            password,
+            oauth_refresh_token: None,
+        });
+
+    let backend = Backend {
+        client,
+        runtime: Handle::try_current().map_err(gix::Error::from_error)?,
+        extra_headers: extra_headers(remote.repo(), url.to_bstring().as_ref())?,
+        redirected_base_url: None,
+    };
+    let mut http = gix_http::Transport::new_http(backend, url, version, false);
+    if let Some(credentials) = credentials {
+        http.set_credentials(credentials)
+            .map_err(gix::Error::from_error)?;
+    }
+    Ok(remote.to_connection_with_transport(Box::new(http)))
 }
 
-impl ConnectionExt for Connection<'_, '_, '_, Box<dyn Transport + Send>> {
-    fn set_http_client(&mut self, client: Arc<dyn HttpClient>) -> Result<(), gix::Error> {
-        let (mut url, version) = self.remote().sanitized_url_and_version(Direction::Fetch)?;
-        if !matches!(url.scheme, Scheme::Http | Scheme::Https) {
-            return Ok(());
-        }
+/// The values of `http.extraHeader` and `http.<url>.extraHeader` for `url`, which
+/// gix only reads for its own HTTP client.
+///
+/// Like in git, a section is ignored after one that matches the url better.
+fn extra_headers(repo: &gix::Repository, url: &BStr) -> Result<Vec<String>, gix::Error> {
+    const KEY: &str = "extraHeader";
 
-        // Sent in a header, so that no url of a request has them, which could end
-        // up in an error or a log.
-        let password = url.set_password(None).unwrap_or_default();
-        let credentials = url
-            .set_user(None)
-            .map(|username| Credentials::UsernamePassword {
-                username,
-                password,
-                oauth_refresh_token: None,
-            });
-
-        let backend = Backend {
-            client,
-            runtime: Handle::try_current().map_err(gix::Error::from_error)?,
-            extra_headers: Vec::new(),
-            redirected_base_url: None,
+    let url = matching::Url::parse(url).or_error()?;
+    let config = repo.config_snapshot();
+    let mut best = None;
+    let mut values = Vec::new();
+    for section in config
+        .plumbing()
+        .sections_by_name_and_filter("http", is_trusted)
+        .into_iter()
+        .flatten()
+        .filter(|section| section.contains_value_name(KEY))
+    {
+        let score = match section.header().subsection_name() {
+            Some(pattern) => {
+                let pattern = matching::Pattern::parse(pattern).ok();
+                match pattern.and_then(|pattern| pattern.match_score(&url)) {
+                    Some(score) => Some(score),
+                    None => continue,
+                }
+            }
+            None => None,
         };
-        let mut http = gix_http::Transport::new_http(backend, url, version, false);
-        if let Some(credentials) = credentials {
-            http.set_credentials(credentials)
-                .map_err(gix::Error::from_error)?;
+        if score >= best {
+            best = score;
+            values.extend(section.values(KEY));
         }
-        *self.transport_mut() = Box::new(http);
-        Ok(())
     }
+    config::tree::Http::EXTRA_HEADER.try_into_extra_header(values)
 }
 
 struct Backend {
@@ -218,10 +247,7 @@ impl Http for Backend {
         Ok(self.request(url, base_url, headers, Some(Vec::new()), None))
     }
 
-    fn configure(&mut self, config: &dyn Any) -> gix::error::Result {
-        if let Some(options) = config.downcast_ref::<gix_http::Options>() {
-            self.extra_headers.clone_from(&options.extra_headers);
-        }
+    fn configure(&mut self, _: &dyn Any) -> gix::error::Result {
         Ok(())
     }
 

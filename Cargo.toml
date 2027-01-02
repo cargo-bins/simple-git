@@ -23,12 +23,15 @@ tracing = "0.1.44"
 
 http = "1"
 
+# The HTTP transport of git without a client for it
+gix-transport = { version = "0.64.0", default-features = false, features = ["http-client"] }
+
 [dependencies.gix]
 version = "0.92.0"
 default-features = false
 features = [
     "comfort",
-    "blocking-http-transport-reqwest",
+    "blocking-network-client",
     "max-performance",
     "worktree-mutation",
     "sha1",

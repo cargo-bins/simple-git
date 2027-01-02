@@ -168,7 +168,10 @@ fn clones_with_the_client() {
             fs::read_to_string(dest.path().join("file")).unwrap(),
             "content"
         );
-        for (url, _) in &*server.requests.lock().unwrap() {
+        let requests = server.requests.lock().unwrap();
+        // The capabilities, the refs and the pack.
+        assert_eq!(requests.len(), 3);
+        for (url, _) in &*requests {
             assert!(url.starts_with(URL), "{url}");
         }
     }
